@@ -1,5 +1,6 @@
 import json
 import os
+import uuid
 from dataclasses import dataclass
 from typing import Annotated
 
@@ -20,6 +21,10 @@ class Item:
 @dataclass
 class Payment:
   status: str
+
+@dataclass
+class BillingKeyPaymentRequest:
+    billing_key: str
 
 app = FastAPI()
 
@@ -135,12 +140,72 @@ def create_reservation(user_id, item_id, quantity):
 def cancel_reservation(user_id, reservation_id):
   pass
 
-# TODO billing key 발급
+# 빌링키 결제 처리 엔드포인트
+@app.post("/api/billings")
+def process_billing_key_payment(
+    billing_key: Annotated[str, Body(embed=True, alias="billingKey")],
+    user_id: Annotated[str, Depends(get_user_from_jwt)]
+):
+    """빌링키를 이용한 결제 처리 API"""
+    print(f"빌링키 결제 요청 - User ID: {user_id}, Billing Key: {billing_key}")  # 디버깅용
+    
+    # 새로운 결제 ID 생성
+    payment_id = f"payment_{uuid.uuid4().hex[:16]}"
+    
+    try:
+        # 포트원 빌링키 결제 API 호출
+        payment_response = portone_client.pay_with_billing_key(
+            payment_id=payment_id,
+            billing_key=billing_key,
+            order_name="월간 이용권 정기결제",
+            customer=portone.common.CustomerInput(
+                id=user_id,
+                name=portone.common.CustomerNameInput(
+                    full="고객명"  # CustomerNameInput으로 감쌈
+                ),
+                email="customer@example.com"  # 실제로는 사용자 정보에서 가져와야 함
+            ),
+            amount=portone.common.PaymentAmountInput(
+                total=8900
+            ),
+            currency="KRW",
+            products=[
+                portone.common.PaymentProduct(
+                    id="monthly_subscription",
+                    name="월간 이용권",
+                    amount=8900,
+                    quantity=1
+                )
+            ]
+        )
+        
+        # 결제 상태를 저장
+        payment_store[payment_id] = Payment("PAID")
+        
+        print(f"빌링키 결제 성공: {payment_response}")
+        
+        return {
+            "success": True,
+            "payment_id": payment_id,
+            "payment": payment_response,
+            "message": "결제가 성공적으로 처리되었습니다."
+        }
+        
+    except Exception as e:
+        print(f"빌링키 결제 실패: {str(e)}")
+        # HTTP 500 에러로 응답
+        raise HTTPException(
+            status_code=500, 
+            detail=f"결제 처리 중 오류가 발생했습니다: {str(e)}"
+        )
 
-def request_billing_key(user_id, item_id, quantity):
-
+async def get_billing_key_async(payment_id):
+  # 페이먼트 아이디로 빌링키 조회
   pass
 
-# TODO 결제 요청하기
-# TODO 예약하기
+# 예약하기
+def create_reservation(user_id, item_id, quantity):
+    pass
 # TODO 예약 취소하기
+
+# TODO 웹훅 처리하기
