@@ -306,11 +306,6 @@ def get_user_from_jwt(authorization: str = Header(None)):
     except jwt.InvalidTokenError as e:
         raise HTTPException(status_code=401, detail=f"유효하지 않은 토큰입니다: {str(e)}")
 
-# JWT 테스트용 엔드포인트
-@app.get("/api/auth/me")
-def get_current_user(user_id: str = Depends(get_user_from_jwt)):
-    """현재 로그인한 사용자 정보 (테스트용)"""
-    return {"user_id": user_id, "message": "JWT 토큰 검증 성공"}
 
 @app.get("/api/plans")
 def list_available_plans():
@@ -324,46 +319,6 @@ def list_available_plans():
         return []
     return plans
 
-# 결제 완료 처리용 엔드포인트
-@app.post("/api/payment/complete")  # 경로 변경
-def complete_payment(
-    payment_id: Annotated[str, Body(embed=True, alias="paymentId")],
-    order_name: Annotated[str, Body(embed=True, alias="orderName")],
-    total_amount: Annotated[int, Body(embed=True, alias="totalAmount")],
-    user_id: Annotated[str, Depends(get_user_from_jwt)]
-):
-    print(f"결제 요청 - User ID: {user_id}, Payment ID: {payment_id}")  # 디버깅용
-    
-    payment = sync_payment(payment_id, order_name, total_amount)
-    if payment is None:
-        return {"error": "결제 동기화에 실패했습니다."}, 400
-    return {"success": True, "payment": payment}
-
-payment_store = {}
-
-def sync_payment(payment_id, expected_order_name=None, expected_amount=None):
-    if payment_id not in payment_store:
-        payment_store[payment_id] = Payment("PENDING")
-    payment = payment_store[payment_id]
-    try:
-        actual_payment = portone_client.get_payment(payment_id=payment_id)
-    except portone.payment.GetPaymentError:
-        return None
-    if isinstance(actual_payment, portone.payment.PaidPayment):
-        # 프론트엔드에서 받은 데이터로 검증
-        if expected_order_name and expected_amount:
-            if (actual_payment.order_name != expected_order_name or 
-                actual_payment.amount.total != expected_amount):
-                print(f"결제 검증 실패: 주문명={actual_payment.order_name}, 금액={actual_payment.amount.total}")
-                return None
-        
-        if payment.status == "PAID":
-            return payment
-        payment.status = "PAID"
-        print("결제 성공", actual_payment)
-    else:
-        return None
-    return payment
 
 async def get_raw_body(request: Request):
     return await request.body()
