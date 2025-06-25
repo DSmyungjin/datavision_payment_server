@@ -12,10 +12,12 @@ user_supabase는 향후 클라이언트에서 직접 접근할 때를 위해 남
 """
 
 import os
-from typing import Dict, List, Optional, Literal
-from datetime import datetime, timedelta
+from typing import Dict, List, Optional, Literal, Union
+from datetime import datetime, timedelta, timezone
 from supabase import create_client, Client
 import dotenv
+from enum import Enum
+import logging
 
 dotenv.load_dotenv()
 
@@ -32,6 +34,38 @@ user_supabase: Client = create_client(url, anon_key)
 
 # 호환성을 위한 기본 클라이언트 (관리자 권한)
 supabase: Client = admin_supabase
+
+# =============================================================================
+# Enum Definitions (Step B)
+# =============================================================================
+
+class SubscriptionStatus(str, Enum):
+    ACTIVE = 'active'
+    PAST_DUE = 'past_due'
+    CANCELED = 'canceled'
+
+class PaymentStatus(str, Enum):
+    PAID = 'paid'
+    FAILED = 'failed'
+
+class BillingCycle(str, Enum):
+    MONTHLY = 'MONTHLY'
+    YEARLY = 'YEARLY'
+
+# =============================================================================
+# Logging Configuration (Step D)
+# =============================================================================
+
+LOG_LEVEL = os.getenv('APP_LOG_LEVEL', 'INFO').upper()
+logging.basicConfig(
+    level=LOG_LEVEL,
+    format='[%(levelname)s] %(asctime)s - %(message)s',
+    datefmt='%Y-%m-%d %H:%M:%S'
+)
+
+# Silence noisy third-party HTTP client loggers
+for noisy in ("httpx", "httpcore", "urllib3"):
+    logging.getLogger(noisy).setLevel(logging.WARNING)
 
 # =============================================================================
 # 1. 구독 관리 (통합된 책임)
@@ -56,25 +90,26 @@ def ensure_user_exists(user_id: str) -> bool:
             response = admin_supabase.table('users').insert(user_data).execute()
             
             if response.data:
-                print(f"새 사용자 생성 완료 - User ID: {user_id}")
+                logging.info(f"새 사용자 생성 완료 - User ID: {user_id}")
                 return True
             else:
-                print(f"사용자 생성 실패 - User ID: {user_id}")
+                logging.error(f"사용자 생성 실패 - User ID: {user_id}")
                 return False
         
         return True  # 이미 존재함
         
     except Exception as e:
-        print(f"사용자 확인/생성 중 오류: {str(e)}")
+        logging.error(f"사용자 확인/생성 중 오류: {str(e)}")
         return False
 
 def create_subscription(
     user_id: str, 
     next_billing_date: str,
     plan_id: int = 1,
-    status: Literal['pending', 'active'] = 'pending',
+    status: str = 'active',
     billing_key_id: Optional[int] = None,
-    schedule_id: Optional[str] = None
+    schedule_id: Optional[str] = None,
+    trial_ends_at: Optional[str] = None
 ) -> Optional[Dict]:
     """
     구독 생성 (관리자 권한 - RLS 우회)
@@ -83,9 +118,10 @@ def create_subscription(
         user_id: 사용자 ID
         next_billing_date: 다음 결제일 (필수 - 비즈니스 로직에서 결정)
         plan_id: 플랜 ID
-        status: 구독 상태 ('pending': 트라이얼, 'active': 정식)
+        status: 구독 상태 ('active'가 기본)
         billing_key_id: 빌링키 ID (정식 구독용)
         schedule_id: 결제 스케줄 ID
+        trial_ends_at: 트라이얼 종료 시점 (타임스탬프)
     """
     try:
         # 1. 사용자 존재 확인 및 생성
@@ -93,7 +129,7 @@ def create_subscription(
             raise Exception(f"사용자 생성 실패: {user_id}")
         
         # 2. 기존 구독 확인 (중복 방지) - 관리자 권한으로 조회
-        existing = admin_supabase.table('subscriptions').select('*').eq('user_id', user_id).in_('status', ['active', 'pending']).execute()
+        existing = admin_supabase.table('subscriptions').select('*').eq('user_id', user_id).eq('status', 'active').execute()
         
         if existing.data:
             raise Exception("이미 활성 구독이 존재합니다")
@@ -105,7 +141,8 @@ def create_subscription(
             'started_at': datetime.now().isoformat(),
             'next_billing_date': next_billing_date,
             'billing_key_id': billing_key_id,
-            'pg_schedule_id': schedule_id
+            'pg_schedule_id': schedule_id,
+            'trial_ends_at': trial_ends_at
         }
         
         # 관리자 권한으로 구독 생성
@@ -113,13 +150,13 @@ def create_subscription(
         
         if response.data:
             subscription = response.data[0]
-            print(f"구독 생성 완료 - User: {user_id}, Status: {status}, ID: {subscription['id']}")
+            logging.info(f"구독 생성 완료 - User: {user_id}, Status: {status}, ID: {subscription['id']}")
             return subscription
         
         return None
         
     except Exception as e:
-        print(f"구독 생성 중 오류: {str(e)}")
+        logging.error(f"구독 생성 중 오류: {str(e)}")
         return None
 
 def update_subscription(
@@ -134,7 +171,13 @@ def update_subscription(
         if subscription_id:
             query = admin_supabase.table('subscriptions').update(updates).eq('id', subscription_id)
         elif user_id:
-            query = admin_supabase.table('subscriptions').update(updates).eq('user_id', user_id).eq('status', 'active')
+            # 활성(active) 또는 트라이얼(pending) 상태 모두 업데이트 대상
+            query = (
+                admin_supabase.table("subscriptions")
+                .update(updates)
+                .eq("user_id", user_id)
+                .eq("status", "active")
+            )
         else:
             raise ValueError("subscription_id 또는 user_id가 필요합니다")
         
@@ -142,7 +185,7 @@ def update_subscription(
         return bool(response.data)
         
     except Exception as e:
-        print(f"구독 업데이트 중 오류: {str(e)}")
+        logging.error(f"구독 업데이트 중 오류: {str(e)}")
         return False
 
 def get_user_subscription(user_id: str, include_details: bool = False) -> Optional[Dict]:
@@ -153,14 +196,30 @@ def get_user_subscription(user_id: str, include_details: bool = False) -> Option
         if include_details:
             response = admin_supabase.table('subscriptions').select(
                 '*, plans(*), billing_keys(*)'
-            ).eq('user_id', user_id).in_('status', ['active', 'pending']).execute()
+            ).eq('user_id', user_id).eq('status', 'active').execute()
         else:
-            response = admin_supabase.table('subscriptions').select('*').eq('user_id', user_id).in_('status', ['active', 'pending']).execute()
+            response = admin_supabase.table('subscriptions').select('*').eq('user_id', user_id).eq('status', 'active').execute()
         
         return response.data[0] if response.data else None
         
     except Exception as e:
-        print(f"구독 조회 중 오류: {str(e)}")
+        logging.error(f"구독 조회 중 오류: {str(e)}")
+        return None
+
+def get_user_subscription_status(user_id: str) -> Optional[Dict]:
+    """
+    사용자의 가장 최신 구독 상태를 포함한 모든 정보를 조회합니다. (관리자 권한 - RLS 우회)
+    상태와 관계없이 가장 최근에 생성된 구독을 가져옵니다.
+    """
+    try:
+        response = admin_supabase.table('subscriptions').select(
+            '*, plans(*), billing_keys(*)'
+        ).eq('user_id', user_id).order('created_at', desc=True).limit(1).execute()
+        
+        return response.data[0] if response.data else None
+        
+    except Exception as e:
+        logging.error(f"구독 상태 조회 중 오류: {str(e)}")
         return None
 
 # =============================================================================
@@ -175,23 +234,67 @@ def save_billing_key(user_id: str, billing_key: str, provider: str = 'portone') 
         # 사용자 존재 확인 및 생성
         if not ensure_user_exists(user_id):
             raise Exception(f"사용자 생성 실패: {user_id}")
-        
+
+        # 1) 이미 기본(default) 빌링키가 존재하는지 확인 -------------------
+        existing = (
+            admin_supabase.table("billing_keys")
+            .select("id, billing_key")
+            .eq("user_id", user_id)
+            .eq("is_default", True)
+            .execute()
+        )
+
+        if existing.data:
+            existing_id = existing.data[0]["id"]
+
+            # 내용이 동일하면 그대로 사용, 다르면 업데이트
+            if existing.data[0]["billing_key"] != billing_key:
+                admin_supabase.table("billing_keys").update(
+                    {
+                        "billing_key": billing_key,
+                        "pg_provider": provider,
+                    }
+                ).eq("id", existing_id).execute()
+
+            logging.info(
+                "기존 기본 빌링키 재사용 - User: %s, BillingKey ID: %s", user_id, existing_id
+            )
+            return existing_id
+
+        # 2) 신규 삽입 ----------------------------------------------------
         billing_key_data = {
-            'user_id': user_id,
-            'pg_provider': provider,
-            'billing_key': billing_key,
-            'is_default': True
+            "user_id": user_id,
+            "pg_provider": provider,
+            "billing_key": billing_key,
+            "is_default": True,
         }
-        
-        response = admin_supabase.table('billing_keys').insert(billing_key_data).execute()
-        
+
+        response = (
+            admin_supabase.table("billing_keys").insert(billing_key_data).execute()
+        )
+
         if response.data:
-            return response.data[0]['id']
-        
+            return response.data[0]["id"]
+
         return None
-        
+
     except Exception as e:
-        print(f"빌링키 저장 중 오류: {str(e)}")
+        # duplicate 키 예외가 발생하면 재조회하여 ID 반환(멱등성 보장)
+        if "duplicate key value" in str(e):
+            try:
+                dup = (
+                    admin_supabase.table("billing_keys")
+                    .select("id")
+                    .eq("user_id", user_id)
+                    .eq("is_default", True)
+                    .execute()
+                )
+                if dup.data:
+                    return dup.data[0]["id"]
+            except Exception:
+                pass
+
+        logging.error(f"빌링키 저장 중 오류: {str(e)}")
         return None
 
 # =============================================================================
@@ -207,29 +310,28 @@ def has_used_trial(user_id: str) -> bool:
         return len(response.data) > 0
         
     except Exception as e:
-        print(f"트라이얼 이력 확인 중 오류: {str(e)}")
+        logging.error(f"트라이얼 이력 확인 중 오류: {str(e)}")
         return False
 
-def start_trial(user_id: str, next_billing_date: str, schedule_id: Optional[str] = None, billing_key_id: Optional[int] = None) -> Optional[Dict]:
+def start_trial(user_id: str, next_billing_date: str, schedule_id: Optional[str] = None, billing_key_id: Optional[int] = None, plan_id: Optional[int] = None) -> Optional[Dict]:
     """
-    트라이얼 시작 (트라이얼 전용)
-    
-    Args:
-        user_id: 사용자 ID
-        next_billing_date: 트라이얼 종료 후 결제일
-        schedule_id: 결제 스케줄 ID (선택사항)
-        billing_key_id: 빌링키 ID (선택사항)
+    사용자의 무료 체험 구독을 시작합니다.
+    내부적으로 create_full_subscription을 호출하여 멱등성을 보장합니다.
     """
+    logging.info(f"사용자 {user_id}의 트라이얼 시작 요청")
     if has_used_trial(user_id):
-        print(f"사용자 {user_id}는 이미 트라이얼을 사용했습니다")
+        logging.warning(f"사용자 {user_id}는 이미 트라이얼을 사용했습니다. 중복 시작을 방지합니다.")
         return None
     
-    return create_subscription(
+    # create_full_subscription은 내부적으로 빌링키 저장 및 구독 생성을 처리합니다.
+    # 빌링키가 없으므로 None으로 전달합니다.
+    return create_full_subscription(
         user_id=user_id,
+        billing_key=None, # 트라이얼 시작 시점에는 빌링키가 없음
         next_billing_date=next_billing_date,
-        status='pending',
+        plan_id=plan_id,
         schedule_id=schedule_id,
-        billing_key_id=billing_key_id
+        status='active' # 트라이얼도 active 상태로 관리
     )
 
 def add_billing_key_to_trial(user_id: str, billing_key: str) -> bool:
@@ -247,7 +349,7 @@ def add_billing_key_to_trial(user_id: str, billing_key: str) -> bool:
         # 1. 빌링키 저장
         billing_key_id = save_billing_key(user_id, billing_key)
         if not billing_key_id:
-            print(f"빌링키 저장 실패")
+            logging.error(f"빌링키 저장 실패")
             return False
         
         # 2. 구독에 빌링키 ID 업데이트
@@ -257,14 +359,14 @@ def add_billing_key_to_trial(user_id: str, billing_key: str) -> bool:
         )
         
         if success:
-            print(f"✅ 트라이얼 구독에 빌링키 추가 완료 - User: {user_id}, BillingKey ID: {billing_key_id}")
+            logging.info(f"✅ 트라이얼 구독에 빌링키 추가 완료 - User: {user_id}, BillingKey ID: {billing_key_id}")
         else:
-            print(f"❌ 구독 업데이트 실패")
+            logging.error(f"❌ 구독 업데이트 실패")
         
         return success
         
     except Exception as e:
-        print(f"빌링키 추가 중 오류: {str(e)}")
+        logging.error(f"빌링키 추가 중 오류: {str(e)}")
         return False
 
 # =============================================================================
@@ -272,46 +374,23 @@ def add_billing_key_to_trial(user_id: str, billing_key: str) -> bool:
 # =============================================================================
 
 def save_payment_schedule(
-    user_id: str, 
+    subscription_id: str, 
     schedule_id: str, 
     schedule_time: str,
-    subscription_type: Literal['trial', 'recurring'] = 'trial'
 ) -> bool:
     """
-    결제 스케줄 저장 (관리자 권한 - RLS 우회)
+    기존 구독에 결제 스케줄 ID를 업데이트합니다.
     """
     try:
-        # 구독 찾기 - 관리자 권한으로 조회
-        if subscription_type == 'trial':
-            subscription = admin_supabase.table('subscriptions').select('*').eq('user_id', user_id).eq('status', 'pending').execute()
-        else:
-            subscription = admin_supabase.table('subscriptions').select('*').eq('user_id', user_id).eq('status', 'active').execute()
-        
         next_billing_date = datetime.fromisoformat(schedule_time.replace('Z', '+00:00')).date().isoformat()
         
-        if subscription.data:
-            # 기존 구독 업데이트
-            subscription_id = subscription.data[0]['id']
-            return update_subscription(
-                subscription_id=subscription_id,
-                pg_schedule_id=schedule_id,
-                next_billing_date=next_billing_date
-            )
-        else:
-            # 새 구독 생성 (정기결제의 경우)
-            if subscription_type == 'recurring':
-                new_subscription = create_subscription(
-                    user_id=user_id,
-                    next_billing_date=next_billing_date,
-                    status='active',
-                    schedule_id=schedule_id
-                )
-                return new_subscription is not None
-        
-        return False
-        
+        return update_subscription(
+            subscription_id=subscription_id,
+            pg_schedule_id=schedule_id,
+            next_billing_date=next_billing_date
+        )
     except Exception as e:
-        print(f"스케줄 저장 중 오류: {str(e)}")
+        logging.error(f"스케줄 저장 중 오류: {str(e)}")
         return False
 
 def get_active_schedules(user_id: str) -> List[Dict]:
@@ -319,7 +398,7 @@ def get_active_schedules(user_id: str) -> List[Dict]:
     활성 스케줄 조회 (관리자 권한 - RLS 우회)
     """
     try:
-        response = admin_supabase.table('subscriptions').select('*').eq('user_id', user_id).in_('status', ['active', 'pending']).not_.is_('pg_schedule_id', 'null').execute()
+        response = admin_supabase.table('subscriptions').select('*').eq('user_id', user_id).eq('status', 'active').not_.is_('pg_schedule_id', 'null').execute()
         
         schedules = []
         if response.data:
@@ -336,7 +415,7 @@ def get_active_schedules(user_id: str) -> List[Dict]:
         return schedules
         
     except Exception as e:
-        print(f"활성 스케줄 조회 중 오류: {str(e)}")
+        logging.error(f"활성 스케줄 조회 중 오류: {str(e)}")
         return []
 
 # =============================================================================
@@ -351,7 +430,7 @@ def is_payment_already_processed(payment_id: str) -> bool:
         response = admin_supabase.table('payments').select('id, status').eq('pg_payment_id', payment_id).execute()
         return len(response.data) > 0
     except Exception as e:
-        print(f"결제 처리 이력 확인 중 오류: {str(e)}")
+        logging.error(f"결제 처리 이력 확인 중 오류: {str(e)}")
         return False
 
 def save_payment_record(payment_id: str, user_id: str, amount: int, status: str) -> bool:
@@ -361,7 +440,7 @@ def save_payment_record(payment_id: str, user_id: str, amount: int, status: str)
     try:
         # 중복 결제 처리 방지 - 멱등성 보장
         if is_payment_already_processed(payment_id):
-            print(f"결제 {payment_id}는 이미 처리되었습니다. 중복 처리를 건너뜁니다.")
+            logging.info(f"결제 {payment_id}는 이미 처리되었습니다. 중복 처리를 건너뜁니다.")
             return True  # 이미 처리된 것은 성공으로 간주
         
         # 사용자 존재 확인 및 생성
@@ -372,11 +451,12 @@ def save_payment_record(payment_id: str, user_id: str, amount: int, status: str)
         subscription = get_user_subscription(user_id)
         subscription_id = subscription['id'] if subscription else None
         
+        # 결제 금액은 PG(PortOne) 기준으로 원화 단위 그대로 저장합니다.
         payment_data = {
             'subscription_id': subscription_id,
             'user_id': user_id,
             'pg_payment_id': payment_id,
-            'amount': amount / 100,
+            'amount': amount,  # 원화(KRW) 단위 그대로 보관
             'status': status.lower()
         }
         
@@ -387,7 +467,13 @@ def save_payment_record(payment_id: str, user_id: str, amount: int, status: str)
         response = admin_supabase.table('payments').insert(payment_data).execute()
         
         if response.data:
-            print(f"새 결제 기록 저장 완료 - Payment ID: {payment_id}, Amount: {amount/100}, Status: {status}")
+            logging.info(
+                "결제 기록 저장 완료 | payment_id=%s amount=%s status=%s user_id=%s",
+                payment_id,
+                amount,
+                status.lower(),
+                user_id,
+            )
             return True
         
         return False
@@ -395,10 +481,10 @@ def save_payment_record(payment_id: str, user_id: str, amount: int, status: str)
     except Exception as e:
         # UNIQUE 제약조건 위반인 경우 (이미 처리됨)
         if 'duplicate key value violates unique constraint' in str(e):
-            print(f"결제 {payment_id}는 이미 처리되었습니다. (DB 제약조건으로 확인)")
+            logging.info(f"결제 {payment_id}는 이미 처리되었습니다. (DB 제약조건으로 확인)")
             return True  # 이미 처리된 것은 성공으로 간주
         
-        print(f"결제 기록 저장 중 오류: {str(e)}")
+        logging.error("결제 기록 저장 중 오류: %s", str(e))
         return False
 
 def save_payment_record_safely(payment_id: str, user_id: str, amount: int, status: str, 
@@ -497,7 +583,7 @@ def get_user_payment_summary(user_id: str) -> Dict:
         }
         
     except Exception as e:
-        print(f"결제 요약 조회 중 오류: {str(e)}")
+        logging.error(f"결제 요약 조회 중 오류: {str(e)}")
         return {
             "has_used_trial": False,
             "active_subscription": None,
@@ -515,33 +601,30 @@ def handle_payment_success(payment_id: str, user_id: str, amount: int) -> bool:
     결제 성공 처리 (중복 방지)
     """
     try:
-        print(f"🎉 결제 성공 처리 시작 - Payment: {payment_id}, User: {user_id}, Amount: {amount}")
+        logging.info("결제 성공 처리 시작 | payment_id=%s user_id=%s amount=%s", payment_id, user_id, amount)
         
         # 1. 안전한 결제 기록 저장 (중복 방지)
         payment_result = save_payment_record_safely(payment_id, user_id, amount, "PAID", "webhook_success")
-        print(f"   결제 기록 처리: {payment_result['action']} - {payment_result['message']}")
+        logging.info("결제 기록 처리: %s - %s", payment_result['action'], payment_result['message'])
         
         if not payment_result['success']:
             return False
         
-        # 2. 구독 활성화 (새 결제인 경우에만)
+        # 2. 구독 정보 업데이트 (새 결제 기록인 경우에만)
         if payment_result['action'] == 'created':
             subscription = get_user_subscription(user_id)
-            if subscription and subscription['status'] == 'pending':
-                # 트라이얼에서 정식으로 전환
+            if subscription:
+                # 다음 결제일 갱신 (트라이얼 종료 후 첫 결제 또는 정기결제)
                 update_success = update_subscription(
                     user_id=user_id,
-                    status='active',
                     next_billing_date=(datetime.now() + timedelta(days=30)).date().isoformat()
                 )
-                print(f"   구독 활성화: {'성공' if update_success else '실패'}")
-        else:
-            print(f"   구독 처리 건너뜀: 중복 결제 처리")
+                logging.info("구독의 다음 결제일 갱신 결과: %s", '성공' if update_success else '실패')
         
         return True
         
     except Exception as e:
-        print(f"❌ 결제 성공 처리 중 오류: {str(e)}")
+        logging.exception("결제 성공 처리 중 오류: %s", str(e))
         return False
 
 def handle_payment_failure(payment_id: str, user_id: str, reason: str) -> bool:
@@ -549,70 +632,96 @@ def handle_payment_failure(payment_id: str, user_id: str, reason: str) -> bool:
     결제 실패 처리 (중복 방지)
     """
     try:
-        print(f"❌ 결제 실패 처리 시작 - Payment: {payment_id}, User: {user_id}, Reason: {reason}")
+        logging.warning("결제 실패 처리 시작 | payment_id=%s user_id=%s reason=%s", payment_id, user_id, reason)
         
         # 1. 안전한 결제 기록 저장 (중복 방지)
         payment_result = save_payment_record_safely(payment_id, user_id, 0, "FAILED", "webhook_failure")
-        print(f"   결제 기록 처리: {payment_result['action']} - {payment_result['message']}")
+        logging.info("결제 기록 처리: %s - %s", payment_result['action'], payment_result['message'])
         
         if not payment_result['success']:
             return False
         
-        # 2. 구독 상태 변경 (새 실패 기록인 경우에만)
+        # 2. 구독 상태 변경 및 재시도 스케줄링 (새 실패 기록인 경우에만)
         if payment_result['action'] == 'created':
-            update_success = update_subscription(user_id=user_id, status='past_due')
-            print(f"   구독 상태 변경 (past_due): {'성공' if update_success else '실패'}")
+            subscription = get_user_subscription(user_id)
+            if not subscription:
+                logging.warning(f"결제 실패 처리를 위한 활성 구독을 찾지 못함 - User ID: {user_id}")
+                return True # 구독이 없으므로 처리 중단
+
+            retry_count = (subscription.get('retry_count') or 0) + 1
+
+            attempt_delays = [3, 7, 14]  # 1차 3일, 2차 7일, 3차 14일 재시도
+            next_retry_days = attempt_delays[min(retry_count - 1, len(attempt_delays) - 1)]
+            next_retry_at = (datetime.now() + timedelta(days=next_retry_days)).isoformat()
+
+            updates = {
+                'status': SubscriptionStatus.PAST_DUE.value,
+                'retry_count': retry_count,
+                'next_retry_at': next_retry_at
+            }
+
+            update_success = update_subscription(user_id=user_id, **updates)
+            logging.info(
+                "구독 past_due 및 재시도 스케줄링 | retry=%s next_retry_at=%s result=%s",
+                retry_count,
+                next_retry_at,
+                '성공' if update_success else '실패'
+            )
         else:
-            print(f"   구독 처리 건너뜀: 중복 실패 처리")
+            logging.info("구독 처리 건너뜀: 중복 실패 처리")
         
         return True
         
     except Exception as e:
-        print(f"❌ 결제 실패 처리 중 오류: {str(e)}")
+        logging.exception("결제 실패 처리 중 오류: %s", str(e))
         return False
 
 # =============================================================================
 # 7. 고수준 비즈니스 함수들
 # =============================================================================
 
-def create_full_subscription(user_id: str, billing_key: str, next_billing_date: str, plan_id: int = 1) -> Optional[Dict]:
+def create_full_subscription(user_id: str, billing_key: Optional[str], next_billing_date: str, plan_id: int, schedule_id: Optional[str] = None, status: str = 'active') -> Optional[Dict]:
     """
-    완전한 구독 생성 (빌링키 + 구독)
-    
-    Args:
-        user_id: 사용자 ID
-        billing_key: 빌링키
-        next_billing_date: 다음 결제일
-        plan_id: 플랜 ID
+    정식 구독을 생성하고, 빌링키를 저장하며, 구독과 빌링키를 연결합니다.
+    - 기존 구독이 있으면 업데이트, 없으면 새로 생성합니다.
+    - 빌링키는 새로 저장합니다.
     """
     try:
-        # 1. 빌링키 저장
-        billing_key_id = save_billing_key(user_id, billing_key)
-        if not billing_key_id:
-            return None
-        
-        # 2. 구독 생성
-        subscription = create_subscription(
-            user_id=user_id,
-            next_billing_date=next_billing_date,
-            plan_id=plan_id,
-            status='active',
-            billing_key_id=billing_key_id
-        )
-        
-        if subscription:
-            return {
-                "subscription_id": subscription['id'],
-                "user_id": user_id,
-                "billing_key": billing_key,
-                "status": "active",
-                "created_at": subscription['started_at']
-            }
-        
-        return None
-        
+        billing_key_id = None
+        if billing_key:
+            # 1. 빌링키 저장
+            billing_key_id = save_billing_key(user_id, billing_key)
+            if not billing_key_id:
+                raise Exception("빌링키 저장 실패")
+
+        # 2. 구독 정보 준비
+        subscription_data = {
+            'user_id': user_id,
+            'plan_id': plan_id,
+            'billing_key_id': billing_key_id,
+            'status': status,
+            'started_at': datetime.now(timezone.utc).isoformat(),
+            'next_billing_date': next_billing_date,
+            'pg_schedule_id': schedule_id,
+        }
+
+        # 3. 기존 구독 확인 및 생성/업데이트
+        existing_subscription = get_user_subscription(user_id)
+        if existing_subscription:
+            # 기존 구독 업데이트
+            response = admin_supabase.table('subscriptions').update(subscription_data).eq('id', existing_subscription['id']).execute()
+        else:
+            # 신규 구독 생성
+            response = admin_supabase.table('subscriptions').insert(subscription_data).execute()
+
+        if response.data:
+            logging.info(f"✅ 구독 생성/업데이트 성공 - User ID: {user_id}")
+            return response.data[0]
+        else:
+            raise Exception("구독 생성 또는 업데이트 실패")
+
     except Exception as e:
-        print(f"완전한 구독 생성 중 오류: {str(e)}")
+        logging.error(f"❌ 정식 구독 생성 중 오류: {str(e)}")
         return None
 
 # =============================================================================
@@ -656,7 +765,7 @@ def update_schedule_status(schedule_id: str, status: str, processed_at: Optional
         subscription_response = admin_supabase.table('subscriptions').select('*').eq('pg_schedule_id', schedule_id).execute()
         
         if not subscription_response.data:
-            print(f"스케줄 ID에 해당하는 구독을 찾을 수 없음: {schedule_id}")
+            logging.error(f"스케줄 ID에 해당하는 구독을 찾을 수 없음: {schedule_id}")
             return False
         
         subscription = subscription_response.data[0]
@@ -664,11 +773,10 @@ def update_schedule_status(schedule_id: str, status: str, processed_at: Optional
         
         # 상태에 따른 처리
         if status == "COMPLETED":
-            # 결제 완료 시 구독을 활성화하고 다음 결제일 설정
+            # 결제 완료 시 다음 결제일 설정. 상태는 이미 'active'이므로 변경 필요 없음.
             next_billing_date = (datetime.now() + timedelta(days=30)).date().isoformat()
             return update_subscription(
                 subscription_id=subscription_id,
-                status='active',
                 next_billing_date=next_billing_date,
                 pg_schedule_id=None
             )
@@ -687,7 +795,7 @@ def update_schedule_status(schedule_id: str, status: str, processed_at: Optional
         return False
         
     except Exception as e:
-        print(f"스케줄 상태 업데이트 중 오류: {str(e)}")
+        logging.error(f"스케줄 상태 업데이트 중 오류: {str(e)}")
         return False
 
 def get_active_schedules_by_user(user_id: str) -> List[Dict]:
@@ -732,7 +840,7 @@ def update_payment_status(payment_id: str, status: str, failure_reason: Optional
         return bool(response.data)
         
     except Exception as e:
-        print(f"결제 상태 업데이트 중 오류: {str(e)}")
+        logging.error(f"결제 상태 업데이트 중 오류: {str(e)}")
         return False
 
 def handle_successful_payment_webhook(payment_id: str, user_id: str, amount: int) -> bool:
@@ -750,7 +858,7 @@ def get_payment_by_id(payment_id: str) -> Optional[Dict]:
         return response.data[0] if response.data else None
         
     except Exception as e:
-        print(f"결제 정보 조회 중 오류: {str(e)}")
+        logging.error(f"결제 정보 조회 중 오류: {str(e)}")
         return None
 
 def get_subscription_by_schedule_id(schedule_id: str) -> Optional[Dict]:
@@ -760,7 +868,7 @@ def get_subscription_by_schedule_id(schedule_id: str) -> Optional[Dict]:
         return response.data[0] if response.data else None
         
     except Exception as e:
-        print(f"스케줄로 구독 조회 중 오류: {str(e)}")
+        logging.error(f"스케줄로 구독 조회 중 오류: {str(e)}")
         return None
 
 def cleanup_old_completed_payments(days_old: int = 90) -> int:
@@ -771,7 +879,7 @@ def cleanup_old_completed_payments(days_old: int = 90) -> int:
         return len(response.data) if response.data else 0
         
     except Exception as e:
-        print(f"오래된 결제 기록 정리 중 오류: {str(e)}")
+        logging.error(f"오래된 결제 기록 정리 중 오류: {str(e)}")
         return 0
 
 def ensure_default_plan_exists() -> bool:
@@ -790,17 +898,193 @@ def ensure_default_plan_exists() -> bool:
             insert_response = admin_supabase.table('plans').insert(default_plan).execute()
             
             if insert_response.data:
-                print("기본 월간 플랜 생성 완료")
+                logging.info("기본 월간 플랜 생성 완료")
                 return True
         else:
-            print("기본 월간 플랜이 이미 존재함")
+            logging.info("기본 월간 플랜이 이미 존재함")
             return True
         
         return False
         
     except Exception as e:
-        print(f"기본 플랜 확인/생성 중 오류: {str(e)}")
+        logging.error(f"기본 플랜 확인/생성 중 오류: {str(e)}")
         return False
+
+# =============================================================================
+# NEW: 레거시 호환 – 트라이얼을 유료 구독으로 업그레이드
+# =============================================================================
+
+def upgrade_trial_to_paid_subscription(user_id: str, billing_key: str) -> Dict:
+    """트라이얼(pending) 구독을 유료(active) 구독으로 업그레이드합니다.
+
+    Args:
+        user_id (str): 사용자 ID
+        billing_key (str): 새 빌링키(예: PortOne billing key)
+
+    Returns:
+        Dict: {
+            'success': bool,
+            'message': str,
+            'billing_key_id': Optional[int]
+        }
+    """
+    try:
+        # 1. 현재 구독 확인 (pending 또는 active 이면서 빌링키 미연결 상태)
+        subscription = get_user_subscription(user_id)
+        if not subscription or (subscription.get('billing_key_id') is not None):
+            return {
+                'success': False,
+                'message': '업그레이드 대상 구독이 없거나 이미 빌링키가 연결되어 있습니다',
+                'billing_key_id': None
+            }
+
+        # 2. 빌링키 저장
+        billing_key_id = save_billing_key(user_id, billing_key)
+        if not billing_key_id:
+            return {
+                'success': False,
+                'message': '빌링키 저장 실패',
+                'billing_key_id': None
+            }
+
+        # 3. 구독 업데이트 → active (status 유지 또는 활성화)
+        next_billing_date = (datetime.now() + timedelta(days=30)).date().isoformat()
+
+        updates = {
+            'billing_key_id': billing_key_id,
+            'next_billing_date': next_billing_date
+        }
+        # pending 상태는 더 이상 사용하지 않으므로, status 변경 로직 제거
+        update_success = update_subscription(user_id=user_id, **updates)
+
+        return {
+            'success': update_success,
+            'message': '업그레이드 완료' if update_success else '구독 업데이트 실패',
+            'billing_key_id': billing_key_id
+        }
+
+    except Exception as e:
+        logging.error(f"트라이얼 업그레이드 중 오류: {str(e)}")
+        return {
+            'success': False,
+            'message': f'예외 발생: {str(e)}',
+            'billing_key_id': None
+        }
+
+# =============================================================================
+# NEW Helper functions for subscription cancellation / resume and billing key deletion
+# =============================================================================
+
+def get_user_subscription_by_status(user_id: str, status: str) -> Optional[Dict]:
+    """특정 상태의 사용자 구독 한 건 조회 (관리자 권한 - RLS 우회)
+
+    사용자 ID와 구독 상태(예: 'active', 'canceled')를 기준으로 구독 정보를
+    조회합니다. 이 함수는 주로 사용자의 특정 상태 구독을 찾아 처리할 때 사용됩니다.
+
+    Args:
+        user_id (str): 조회할 사용자의 ID.
+        status (str): 조회할 구독의 상태.
+
+    Returns:
+        Optional[Dict]: 조회된 구독 정보 딕셔너리. 해당하는 구독이 없으면 None.
+    """
+    try:
+        response = (
+            admin_supabase.table("subscriptions")
+            .select("*")
+            .eq("user_id", user_id)
+            .eq("status", status)
+            .execute()
+        )
+        return response.data[0] if response.data else None
+    except Exception as e:
+        logging.error("구독 조회 중 오류: %s", str(e))
+        return None
+
+def mark_billing_key_deleted(billing_key_id: str) -> bool:
+    """빌링키를 논리적으로 삭제 처리 (deleted_at 설정 및 is_default 해제)
+
+    데이터베이스에서 빌링키 레코드를 실제로 삭제하는 대신, `deleted_at` 타임스탬프를
+    기록하여 비활성화합니다. 이를 'Soft Delete'라고 하며, 데이터 복구나 추적에
+    유용합니다. 또한, 더 이상 기본 결제 수단이 아니므로 `is_default` 플래그도
+    해제합니다.
+
+    Args:
+        billing_key_id (str): 논리적으로 삭제할 빌링키의 ID.
+
+    Returns:
+        bool: 업데이트 성공 시 True, 그렇지 않으면 False.
+    """
+    try:
+        update_data = {
+            "deleted_at": datetime.now().isoformat(),
+            "is_default": False,
+        }
+        response = (
+            admin_supabase.table("billing_keys")
+            .update(update_data)
+            .eq("id", billing_key_id)
+            .execute()
+        )
+        return bool(response.data)
+    except Exception as e:
+        logging.error("빌링키 삭제 표기 중 오류: %s", str(e))
+        return False
+
+def get_billing_key_value(billing_key_id: str) -> Optional[str]:
+    """Billing Key의 원본 문자열 조회 (관리자 권한 - RLS 우회)
+
+    데이터베이스에 저장된 빌링키 ID를 사용하여 PortOne API 호출에 필요한
+    실제 빌링키 문자열을 조회합니다.
+
+    Args:
+        billing_key_id (str): 조회할 빌링키의 ID.
+
+    Returns:
+        Optional[str]: 빌링키 문자열. 조회 실패 시 None.
+    """
+    try:
+        response = (
+            admin_supabase.table("billing_keys")
+            .select("billing_key")
+            .eq("id", billing_key_id)
+            .execute()
+        )
+        if response.data:
+            return response.data[0]["billing_key"]
+        return None
+    except Exception as e:
+        logging.error("빌링키 값 조회 중 오류: %s", str(e))
+        return None
+
+def get_billing_key_for_user(billing_key_id: str, user_id: str) -> Optional[Dict]:
+    """특정 사용자의 빌링키 정보를 조회 (소유권 확인용, 관리자 권한 - RLS 우회)
+
+    빌링키 ID와 사용자 ID를 함께 사용하여, 해당 빌링키가 정말로 해당 사용자의
+    소유인지 확인하는 보안 목적의 함수입니다. 이를 통해 다른 사용자의 결제 정보를
+    수정하거나 삭제하는 것을 방지할 수 있습니다.
+
+    Args:
+        billing_key_id (str): 확인할 빌링키의 ID.
+        user_id (str): 소유권을 확인할 사용자의 ID.
+
+    Returns:
+        Optional[Dict]: 빌링키 레코드. 소유자가 아니거나 존재하지 않으면 None.
+    """
+    try:
+        response = (
+            admin_supabase.table("billing_keys")
+            .select("*")
+            .eq("id", billing_key_id)
+            .eq("user_id", user_id)
+            .is_('deleted_at', 'null')
+            .single()
+            .execute()
+        )
+        return response.data if response.data else None
+    except Exception as e:
+        logging.error("사용자 빌링키 조회 중 오류: %s", str(e))
+        return None
 
 # =============================================================================
 # 9. 테스트 및 개발용 함수들
@@ -827,25 +1111,25 @@ def cleanup_test_user_data(user_id: str, confirm_deletion: bool = False) -> Dict
             'user_deleted': False
         }
         
-        print(f"🧹 사용자 {user_id} 데이터 정리 {'실행' if confirm_deletion else '시뮬레이션'}")
+        logging.info(f"🧹 사용자 {user_id} 데이터 정리 {'실행' if confirm_deletion else '시뮬레이션'}")
         
-        # 1. 구독 정보 조회 및 삭제
-        subscriptions = admin_supabase.table('subscriptions').select('*').eq('user_id', user_id).execute()
-        cleanup_result['subscriptions'] = len(subscriptions.data) if subscriptions.data else 0
-        
-        if confirm_deletion and subscriptions.data:
-            for subscription in subscriptions.data:
-                print(f"   구독 삭제: ID={subscription['id']}, Status={subscription['status']}")
-            admin_supabase.table('subscriptions').delete().eq('user_id', user_id).execute()
-        
-        # 2. 결제 기록 조회 및 삭제
+        # 1. 결제 기록 조회 및 삭제 (먼저 수행하여 FK 제약 위반 방지)
         payments = admin_supabase.table('payments').select('*').eq('user_id', user_id).execute()
         cleanup_result['payments'] = len(payments.data) if payments.data else 0
-        
+
         if confirm_deletion and payments.data:
             for payment in payments.data:
-                print(f"   결제 기록 삭제: ID={payment['pg_payment_id']}, Status={payment['status']}")
+                logging.info(f"   결제 기록 삭제: ID={payment['pg_payment_id']}, Status={payment['status']}")
             admin_supabase.table('payments').delete().eq('user_id', user_id).execute()
+
+        # 2. 구독 정보 조회 및 삭제 (결제 기록 삭제 후 안전하게 수행)
+        subscriptions = admin_supabase.table('subscriptions').select('*').eq('user_id', user_id).execute()
+        cleanup_result['subscriptions'] = len(subscriptions.data) if subscriptions.data else 0
+
+        if confirm_deletion and subscriptions.data:
+            for subscription in subscriptions.data:
+                logging.info(f"   구독 삭제: ID={subscription['id']}, Status={subscription['status']}")
+            admin_supabase.table('subscriptions').delete().eq('user_id', user_id).execute()
         
         # 3. 빌링키 조회 및 삭제
         billing_keys = admin_supabase.table('billing_keys').select('*').eq('user_id', user_id).execute()
@@ -853,22 +1137,22 @@ def cleanup_test_user_data(user_id: str, confirm_deletion: bool = False) -> Dict
         
         if confirm_deletion and billing_keys.data:
             for billing_key in billing_keys.data:
-                print(f"   빌링키 삭제: ID={billing_key['id']}, Key={billing_key['billing_key'][:10]}...")
+                logging.info(f"   빌링키 삭제: ID={billing_key['id']}, Key={billing_key['billing_key'][:10]}...")
             admin_supabase.table('billing_keys').delete().eq('user_id', user_id).execute()
         
         # 4. 사용자 정보는 유지 (실제 사용자 계정이므로)
         # 필요시 주석 해제: admin_supabase.table('users').delete().eq('id', user_id).execute()
         
-        print(f"📊 정리 {'완료' if confirm_deletion else '예상'} 결과:")
-        print(f"   - 구독: {cleanup_result['subscriptions']}건")
-        print(f"   - 결제 기록: {cleanup_result['payments']}건") 
-        print(f"   - 빌링키: {cleanup_result['billing_keys']}건")
-        print(f"   - 사용자: 유지됨 (실제 계정)")
+        logging.info(f"📊 정리 {'완료' if confirm_deletion else '예상'} 결과:")
+        logging.info(f"   - 구독: {cleanup_result['subscriptions']}건")
+        logging.info(f"   - 결제 기록: {cleanup_result['payments']}건") 
+        logging.info(f"   - 빌링키: {cleanup_result['billing_keys']}건")
+        logging.info(f"   - 사용자: 유지됨 (실제 계정)")
         
         return cleanup_result
         
     except Exception as e:
-        print(f"❌ 데이터 정리 중 오류: {str(e)}")
+        logging.error(f"❌ 데이터 정리 중 오류: {str(e)}")
         return {'error': str(e), 'subscriptions': 0, 'payments': 0, 'billing_keys': 0, 'user_deleted': False}
 
 def reset_test_user_to_fresh_state(user_id: str) -> bool:
@@ -882,7 +1166,7 @@ def reset_test_user_to_fresh_state(user_id: str) -> bool:
         bool: 성공 여부
     """
     try:
-        print(f"🔄 사용자 {user_id}를 신규 상태로 초기화")
+        logging.info(f"🔄 사용자 {user_id}를 신규 상태로 초기화")
         
         # 1. 기존 데이터 정리
         cleanup_result = cleanup_test_user_data(user_id, confirm_deletion=True)
@@ -894,12 +1178,22 @@ def reset_test_user_to_fresh_state(user_id: str) -> bool:
         user_created = ensure_user_exists(user_id)
         
         if user_created:
-            print(f"✅ 사용자 {user_id} 신규 상태 초기화 완료")
+            logging.info(f"✅ 사용자 {user_id} 신규 상태 초기화 완료")
             return True
         else:
-            print(f"❌ 사용자 {user_id} 초기화 실패")
+            logging.error(f"❌ 사용자 {user_id} 초기화 실패")
             return False
             
     except Exception as e:
-        print(f"❌ 사용자 초기화 중 오류: {str(e)}")
-        return False 
+        logging.error(f"❌ 사용자 초기화 중 오류: {str(e)}")
+        return False
+
+def get_active_plans() -> List[Dict]:
+    """활성화된 모든 요금제 목록을 조회합니다."""
+    response = admin_supabase.table('plans').select('*').eq('is_active', True).execute()
+    return response.data if response.data else []
+
+def get_plan_by_id(plan_id: int) -> Optional[Dict]:
+    """ID로 특정 요금제 정보를 조회합니다."""
+    response = admin_supabase.table('plans').select('*').eq('id', plan_id).single().execute()
+    return response.data if response.data else None 

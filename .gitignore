@@ -1,0 +1,12 @@
+.env
+.venv
+.pytest_cache
+__pycache__
+.DS_Store
+.vscode
+.idea
+.pytest_cache
+.coverage
+.coverage.*
+.coverage.xml
+uv.lock
