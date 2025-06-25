@@ -71,6 +71,46 @@ for noisy in ("httpx", "httpcore", "urllib3"):
 # 1. 구독 관리 (통합된 책임)
 # =============================================================================
 
+def get_user_active_entitlement(user_id: str, plan_id: int = None) -> Optional[Dict]:
+    """
+    사용자의 현재 유효한(만료되지 않은) 권한을 조회합니다.
+    """
+    try:
+        query = admin_supabase.table('user_entitlements').select('*').eq('user_id', user_id).gt('expires_at', datetime.now(timezone.utc).isoformat())
+        if plan_id:
+            query = query.eq('plan_id', plan_id)
+        
+        response = query.order('expires_at', desc=True).limit(1).execute()
+        return response.data[0] if response.data else None
+    except Exception as e:
+        logging.error(f"사용자 권한 조회 중 오류: {str(e)}")
+        return None
+
+def create_user_entitlement(
+    user_id: str,
+    plan_id: int,
+    expires_at: datetime,
+    subscription_id: str
+) -> Optional[Dict]:
+    """
+    사용자에게 새로운 서비스 이용 권한을 부여합니다.
+    """
+    try:
+        entitlement_data = {
+            "user_id": user_id,
+            "plan_id": plan_id,
+            "expires_at": expires_at.isoformat(),
+            "subscription_id": subscription_id,
+        }
+        response = admin_supabase.table('user_entitlements').insert(entitlement_data).execute()
+        if response.data:
+            logging.info(f"사용자 권한 생성 완료 - User: {user_id}, Plan: {plan_id}, Expires: {expires_at}")
+            return response.data[0]
+        return None
+    except Exception as e:
+        logging.error(f"사용자 권한 생성 중 오류: {str(e)}")
+        return None
+
 def ensure_user_exists(user_id: str) -> bool:
     """
     사용자가 존재하지 않으면 생성 (관리자 권한 - RLS 우회)
@@ -151,6 +191,18 @@ def create_subscription(
         if response.data:
             subscription = response.data[0]
             logging.info(f"구독 생성 완료 - User: {user_id}, Status: {status}, ID: {subscription['id']}")
+            
+            # NEW: 구독 생성 시 서비스 이용 권한(Entitlement)도 함께 생성
+            expires_at_str = trial_ends_at if trial_ends_at else next_billing_date
+            expires_at_dt = datetime.fromisoformat(expires_at_str.replace('Z', '+00:00'))
+            
+            create_user_entitlement(
+                user_id=user_id,
+                plan_id=plan_id,
+                expires_at=expires_at_dt,
+                subscription_id=subscription['id']
+            )
+            
             return subscription
         
         return None
@@ -716,6 +768,18 @@ def create_full_subscription(user_id: str, billing_key: Optional[str], next_bill
 
         if response.data:
             logging.info(f"✅ 구독 생성/업데이트 성공 - User ID: {user_id}")
+            
+            # NEW: 구독 생성 시 서비스 이용 권한(Entitlement)도 함께 생성
+            expires_at_str = trial_ends_at if trial_ends_at else next_billing_date
+            expires_at_dt = datetime.fromisoformat(expires_at_str.replace('Z', '+00:00'))
+            
+            create_user_entitlement(
+                user_id=user_id,
+                plan_id=plan_id,
+                expires_at=expires_at_dt,
+                subscription_id=response.data[0]['id']
+            )
+            
             return response.data[0]
         else:
             raise Exception("구독 생성 또는 업데이트 실패")

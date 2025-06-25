@@ -17,16 +17,9 @@ import jwt
 import database as db
 
 dotenv.load_dotenv()
-#TODO 설정값 상수중 상품에 대한 것은 plan id로 변경하고 db에서 가져오도록 수정
 # 설정값 상수
 SUBSCRIPTION_CURRENCY = "KRW"
 DEFAULT_PAYMENT_HOUR = 10  # 정기 결제 시간 (오전 10시)
-
-# 사용자 타입별 트라이얼 기간 정책
-TRIAL_PERIOD_POLICY = {
-    "trial": 14,        # 신규 트라이얼 사용자: 14일
-}
-
 @dataclass
 class Item:
   id: str
@@ -375,53 +368,49 @@ def sync_payment(payment_id, expected_order_name=None, expected_amount=None):
 async def get_raw_body(request: Request):
     return await request.body()
 
-@app.get("/api/item")
-def get_item():
-    return items["shoes"]
-
-# portone_server_sdk.payment.payment_schedule
-def create_reservation(user_id, item_id, quantity):
-  pass
-
-def cancel_reservation(user_id, reservation_id):
-  pass
 
 # 빌링키 결제 처리 엔드포인트 (자동 정책 적용)
 @app.post("/api/billings")
 def process_billing_key_payment(
-    user_id: Annotated[str, Depends(get_user_from_jwt)],  # JWT에서 자동 추출
+    user_id: Annotated[str, Depends(get_user_from_jwt)],
     billing_key: Annotated[str, Body(embed=True, alias="billingKey")],
     plan_id: Annotated[int, Body(embed=True, alias="planId")],
 ):
-    """빌링키를 이용한 자동 결제 API - 서버가 사용자 상태에 따라 자동 처리"""
-    payment_id = generate_payment_id("payment")
+    """빌링키를 이용한 자동 결제 API - 새로운 Entitlement 기반 로직"""
     
     print(f"빌링키 결제 요청 - User ID: {user_id}, Plan ID: {plan_id}")
     
     try:
-        # 0. 요금제 정보 조회 및 검증
+        # 1. 요금제 정보 조회 및 검증
         plan = db.get_plan_by_id(plan_id)
         if not plan or not plan.get('is_active'):
             raise HTTPException(status_code=404, detail="요금제를 찾을 수 없거나 활성화되지 않았습니다.")
 
-        # 1. 사용자 구독 현황 파악 ------------------------------------------------
-        subscription_info = db.get_user_subscription(user_id)
-        has_used_trial = bool(subscription_info and subscription_info.get("status") != "pending")
+        # 2. 사용자의 현재 '활성' 권한 확인
+        active_entitlement = db.get_user_active_entitlement(user_id, plan_id)
 
-        # 2. 트라이얼 미사용 → 트라이얼 경로 ------------------------------------
-        if not has_used_trial:
-            return handle_trial_user_payment(user_id, billing_key, payment_id, plan)
+        # 3. 시나리오 분기
+        # 시나리오 A: 유효한 권한이 이미 존재함 (업그레이드/변경 등은 별도 API에서 처리)
+        if active_entitlement:
+            subscription = db.get_user_subscription(user_id) # status: active 인 구독
+            if subscription:
+                # 빌링키만 교체하는 경우
+                return handle_active_user_update_billing_key(user_id, billing_key, plan['id'])
+            else: # 구독은 취소(canceled)했지만 권한은 남은 경우 -> 재개
+                return resume_subscription_with_new_key(user_id, billing_key, plan, active_entitlement)
 
-        # 3. 활성 구독 + 예약이 이미 존재하면 즉시 결제하지 않고 빌링키만 교체 ----
-        if (
-            subscription_info
-            and subscription_info.get("status") == "active"
-            and subscription_info.get("pg_schedule_id")
-        ):
-            return handle_active_user_update_billing_key(user_id, billing_key, plan['id'])
+        # 시나리오 B: 유효한 권한이 없음 -> 신규 구독 또는 만료 후 재구독
+        # B-1. 이전에 트라이얼을 한 번이라도 사용했는지 확인 (구독 기록 전체 조회)
+        subscription_history = db.get_user_subscription_status(user_id) # 가장 최신 구독 기록
+        has_used_trial = bool(subscription_history)
 
-        # 4. 그 외(구독 없음 · past_due · 예약 누락) → 즉시 결제 + 다음 스케줄 ------
-        return handle_existing_user_payment(user_id, billing_key, payment_id, plan)
+        if not has_used_trial and plan.get('trial_period_days', 0) > 0:
+            # 트라이얼 사용한 적 없고, 플랜이 트라이얼을 제공 -> 신규 트라이얼
+            return handle_trial_user_payment(user_id, billing_key, plan)
+        else:
+            # 트라이얼 사용했거나, 플랜이 트라이얼 미제공 -> 즉시 결제
+            payment_id = generate_payment_id("payment")
+            return handle_existing_user_payment(user_id, billing_key, payment_id, plan)
             
     except Exception as e:
         print(f"빌링키 결제 처리 중 예상치 못한 오류: {str(e)}")
@@ -430,15 +419,57 @@ def process_billing_key_payment(
             detail=f"결제 처리 중 오류가 발생했습니다: {str(e)}"
         )
 
-def handle_trial_user_payment(user_id: str, billing_key: str, payment_id: str, plan: dict):
-    """신규 사용자 트라이얼 처리: 14일 후 첫 결제 예약"""
+def resume_subscription_with_new_key(user_id: str, billing_key: str, plan: dict, entitlement: dict):
+    """(NEW) 권한은 남았지만 구독이 취소된 사용자가 새 빌링키로 재개하는 경우"""
+    print(f"구독 재개 처리 (새 빌링키) - User ID: {user_id}")
+    
+    # 1. 새 빌링키 저장
+    billing_key_id = db.save_billing_key(user_id, billing_key)
+    if not billing_key_id:
+        raise HTTPException(status_code=500, detail="새로운 결제 수단 저장에 실패했습니다.")
+
+    # 2. 기존 구독(canceled)을 찾아 상태를 active로 변경, 빌링키 ID 업데이트
+    subscription_id = entitlement.get('subscription_id')
+    db.update_subscription(
+        subscription_id=subscription_id,
+        status='active',
+        billing_key_id=billing_key_id,
+        plan_id=plan['id'] # 요금제 변경도 지원
+    )
+
+    # 3. 남은 권한 만료일에 맞춰 PortOne 결제 새로 예약
+    expires_at = datetime.fromisoformat(entitlement['expires_at'].replace('Z', '+00:00'))
+    time_to_pay = expires_at.isoformat()
+    payment_id = generate_payment_id("recurring")
+    
+    schedule_result = create_payment_schedule(billing_key, payment_id, time_to_pay, plan)
+
+    if not schedule_result.get("success"):
+        # 여기서 실패하면 롤백을 고려해야 하지만, 일단 에러를 발생시켜 문제를 알림
+        raise HTTPException(status_code=500, detail=f"결제 예약에 실패했습니다: {schedule_result.get('message')}")
+
+    # 4. 구독 정보의 pg_schedule_id 업데이트
+    db.update_subscription(subscription_id=subscription_id, pg_schedule_id=payment_id)
+
+    return {
+        "success": True,
+        "type": "resumed_with_new_key",
+        "message": "구독이 성공적으로 재개되었습니다. 남은 기간 만료 후 새 결제 수단으로 자동 결제됩니다.",
+        "next_payment_date": expires_at.date().isoformat()
+    }
+
+def handle_trial_user_payment(user_id: str, billing_key: str, plan: dict):
+    """신규 사용자 트라이얼 처리: DB에서 트라이얼 기간 조회"""
     print(f"신규 사용자 트라이얼 처리 - User ID: {user_id}")
     
-    # 0. 빌링키를 먼저 저장해 ID 확보
+    trial_days = plan.get('trial_period_days', 0)
+    if not (trial_days > 0 and plan.get('is_trial_allowed', True)):
+        raise HTTPException(status_code=400, detail="이 플랜은 무료 체험을 제공하지 않습니다.")
+        
+    # 빌링키를 먼저 저장해 ID 확보
     billing_key_id = db.save_billing_key(user_id, billing_key)
 
-    # 14일 후 첫 결제 예약 - 공통 함수 사용 (billing_key_id 포함)
-    trial_days = TRIAL_PERIOD_POLICY["trial"]
+    # N일 후 첫 결제 예약 - 공통 함수 사용 (billing_key_id 포함)
     result = create_scheduled_payment(
         billing_key,
         user_id,
