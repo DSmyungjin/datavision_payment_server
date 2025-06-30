@@ -1,46 +1,105 @@
 import json
+import logging
 import os
 import uuid
 from dataclasses import dataclass
-from typing import Annotated, Optional, Dict, Any
+from typing import Annotated, Optional, Dict, Any, List
 from functools import wraps
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, date
 from calendar import monthrange
 
 import portone_server_sdk as portone
 from fastapi import Body, Depends, FastAPI, Request, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-import dotenv 
-import jwt 
+from pydantic import BaseModel, Field
+import dotenv
+import jwt
+import requests
 
 # 데이터베이스 모듈 import
 import database as db
 
-dotenv.load_dotenv()
+# ==================== 환경 변수 및 로깅 설정 ====================
+
+# 서울 시간(KST, UTC+9) 정의
+KST = timezone(timedelta(hours=9))
+
+# APP_ENV에 따라 다른 .env 파일 로드
+app_env = os.getenv("APP_ENV", "development")
+dotenv_path = ".env.production" if app_env == "production" else ".env"
+dotenv.load_dotenv(dotenv_path=dotenv_path)
+
+# 로깅 설정
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
+
+
 # 설정값 상수
 SUBSCRIPTION_CURRENCY = "KRW"
 DEFAULT_PAYMENT_HOUR = 10  # 정기 결제 시간 (오전 10시)
-@dataclass
-class Item:
-  id: str
-  name: str
-  price: int
-  currency: portone.common.Currency
+CORS_ALLOWED_ORIGINS = os.getenv("CORS_ALLOWED_ORIGINS", "http://localhost:3001").split(',')
+PORTONE_IS_FOR_TEST = os.getenv("PORTONE_IS_FOR_TEST", "True").lower() == 'true'
+JWT_VERIFY_AUDIENCE = os.getenv("JWT_VERIFY_AUDIENCE", "False").lower() == 'true'
+
 
 @dataclass
-class Payment:
-  status: str
+class Item:
+    id: str
+    name: str
+    price: int
+    currency: portone.common.Currency
+
 
 @dataclass
 class BillingKeyPaymentRequest:
     billing_key: str
 
-app = FastAPI()
+# ==================== Pydantic Models for API Docs ====================
 
-# CORS 설정 추가
+class PlanModel(BaseModel):
+    id: int
+    name: str
+    price: int
+    billing_cycle: str = Field(..., description="결제 주기 (e.g., 'MONTHLY')")
+    trial_period_days: int = Field(..., description="요금제가 제공하는 무료 체험 기간(일)")
+
+class SubscriptionStatusModel(BaseModel):
+    status: Optional[str] = Field(None, description="현재 구독 상태. 'active': 활성, 'canceled': 취소(만료일까지 사용 가능), 'past_due': 연체")
+    plan_name: Optional[str] = Field(None, description="현재 구독중인 요금제 이름")
+    price: Optional[int] = Field(None, description="요금제 가격")
+    billing_cycle: Optional[str] = Field(None, description="결제 주기")
+    started_at: Optional[datetime] = Field(None, description="구독 시작일")
+    next_billing_date: Optional[date] = Field(None, description="다음 결제 예정일. 'canceled' 상태에서는 서비스 만료일을 의미합니다.")
+    canceled_at: Optional[datetime] = Field(None, description="구독 취소일")
+    has_billing_key: bool = Field(..., description="현재 구독에 연결된 유효한 결제수단(빌링키) 존재 여부")
+    billing_key_id: Optional[str] = Field(None, description="데이터베이스에 저장된 빌링키의 고유 ID")
+
+class GeneralSuccessResponse(BaseModel):
+    success: bool = True
+    message: str
+
+class ResumeSuccessResponse(GeneralSuccessResponse):
+    next_billing_date: date
+
+class DeleteBillingKeyResponse(GeneralSuccessResponse):
+    billing_key_id: str
+    deleted_at: Optional[datetime]
+
+class BillingsRequestModel(BaseModel):
+    billingKey: str
+    planId: int
+
+
+app = FastAPI(
+    title="DataVision 구독 결제 API",
+    description="PortOne을 이용한 구독 결제 시스템의 API 명세서입니다.",
+    version="1.0.0",
+)
+
+# CORS 설정 추가 (환경 변수 사용)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3001"],  # Next.js 개발 서버
+    allow_origins=CORS_ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -52,14 +111,15 @@ portone_client = portone.PaymentClient(secret=os.environ["PORTONE_V2_API_KEY_SEC
 
 def format_payment_datetime(days_offset: int, hour: int = DEFAULT_PAYMENT_HOUR) -> str:
     """결제 날짜/시간 포맷팅 공통 함수"""
-    target_date = datetime.now() + timedelta(days=days_offset)
+    target_date = datetime.now(KST) + timedelta(days=days_offset)
     formatted_date = target_date.replace(
         hour=hour, 
         minute=0, 
         second=0, 
         microsecond=0
     )
-    return formatted_date.isoformat() + "Z"
+    # PortOne API는 UTC 시간을 요구하므로 UTC로 변환 후 Z 포맷으로 변경
+    return formatted_date.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z')
 
 def generate_payment_id(prefix: str) -> str:
     """결제 ID 생성 공통 함수"""
@@ -80,7 +140,7 @@ def get_payment_info_safely(payment_id: str) -> Optional[Dict[str, Any]]:
             'amount': amount
         }
     except Exception as e:
-        print(f"결제 정보 조회 중 오류: {str(e)}")
+        logger.error(f"결제 정보 조회 중 오류: {str(e)}")
         return None
 
 def handle_portone_errors(func):
@@ -188,14 +248,21 @@ def create_scheduled_payment(
     payment_time = format_payment_datetime(days_offset)
     payment_id = generate_payment_id(payment_type)
     
-    print(f"{payment_type} 결제 예약 - User ID: {user_id}, 예약 시간: {payment_time}, Plan: {plan['name']}")
+    logger.info(f"{payment_type} 결제 예약 - User ID: {user_id}, 예약 시간: {payment_time}, Plan: {plan['name']}")
     
     result = create_payment_schedule(billing_key, payment_id, payment_time, plan)
     
     if result["success"]:
+        # 스케줄 시간을 datetime 객체로 변환
+        scheduled_datetime = datetime.fromisoformat(payment_time.replace('Z', '+00:00'))
+        
+        # PortOne이 반환한 실제 schedule_id 추출
+        actual_schedule_id = result.get("actual_schedule_id")
+        
         # DB 저장 로직
         if payment_type == "trial_first":
-            next_billing_date = (datetime.now() + timedelta(days=days_offset)).date().isoformat()
+            # 트라이얼 기간 계산 시 다음날 자정까지 포함하도록 +1일 추가
+            next_billing_date = (datetime.now(KST) + timedelta(days=days_offset + 1)).date().isoformat()
             trial_subscription = db.start_trial(
                 user_id,
                 next_billing_date,
@@ -204,9 +271,22 @@ def create_scheduled_payment(
                 plan['id'],
             )
             
+            # 스케줄 히스토리에 기록 - payment_id와 actual_schedule_id 모두 저장
+            if trial_subscription:
+                db.create_payment_schedule_record(
+                    subscription_id=trial_subscription['id'],
+                    user_id=user_id,
+                    pg_schedule_id=payment_id,  # 우리가 지정한 payment_id
+                    actual_schedule_id=actual_schedule_id,  # PortOne이 부여한 실제 schedule_id
+                    scheduled_time=scheduled_datetime,
+                    plan_id=plan['id'],
+                    reason="TRIAL_FIRST_PAYMENT"
+                )
+            
             return {
                 "success": True,
                 "schedule_id": payment_id,
+                "actual_schedule_id": actual_schedule_id,
                 "schedule_time": payment_time,
                 "subscription_id": trial_subscription['id'] if trial_subscription else None,
                 "message": f"{days_offset}일 무료 체험 후 자동 결제가 시작됩니다."
@@ -217,9 +297,21 @@ def create_scheduled_payment(
                 return {"success": False, "message": "정기결제를 예약할 활성 구독을 찾을 수 없습니다."}
             db.save_payment_schedule(subscription['id'], payment_id, payment_time)
             
+            # 스케줄 히스토리에 기록 - payment_id와 actual_schedule_id 모두 저장
+            db.create_payment_schedule_record(
+                subscription_id=subscription['id'],
+                user_id=user_id,
+                pg_schedule_id=payment_id,  # 우리가 지정한 payment_id
+                actual_schedule_id=actual_schedule_id,  # PortOne이 부여한 실제 schedule_id
+                scheduled_time=scheduled_datetime,
+                plan_id=plan['id'],
+                reason="RECURRING_PAYMENT"
+            )
+            
             return {
                 "success": True,
                 "schedule_id": payment_id,
+                "actual_schedule_id": actual_schedule_id,
                 "schedule_time": payment_time,
                 "message": f"{days_offset}일 후 정기 결제가 예약되었습니다."
             }
@@ -231,7 +323,7 @@ def create_scheduled_payment(
 
 def calculate_next_monthly_payment_date() -> datetime:
     """다음 월 정기 결제 날짜 계산 (베스트 프랙티스)"""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(KST) # 서울 시간 기준으로 계산
     current_day = now.day
     
     # 다음 달 같은 날짜로 설정
@@ -260,7 +352,7 @@ def calculate_next_monthly_payment_date() -> datetime:
         minute=0,
         second=0,
         microsecond=0,
-        tzinfo=timezone.utc
+        tzinfo=KST # 서울 시간대로 설정
     )
     
     return next_payment_date
@@ -285,29 +377,48 @@ def save_payment_record_with_status(
 
 # ==================== 기존 함수들 ====================
 
-def get_user_from_jwt(authorization: str = Header(None)):
-    """JWT 토큰에서 사용자 정보 추출"""
+class UserInfo(BaseModel):
+    id: str
+    email: Optional[str] = None
+    full_name: Optional[str] = None
+
+def get_user_from_jwt(authorization: str = Header(None)) -> UserInfo:
+    """JWT 토큰에서 사용자 정보 추출 (객체로 반환)"""
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="JWT 토큰이 필요합니다")
     
     token = authorization.split(" ")[1]
     try:
-        # Supabase JWT 검증 (일단 간단한 버전)
+        # Supabase JWT 검증
         payload = jwt.decode(
             token, 
             os.environ.get("SUPABASE_JWT_SECRET", "your-secret-key"), 
             algorithms=["HS256"],
             audience="authenticated",
-            options={"verify_aud": False}  # 개발용으로 일단 비활성화
+            options={"verify_aud": JWT_VERIFY_AUDIENCE}
         )
-        return payload.get("sub")  # user_id 반환
+        
+        user_id = payload.get("sub")
+        if not user_id:
+            raise HTTPException(status_code=401, detail="유효하지 않은 토큰입니다: sub 클레임이 없습니다.")
+            
+        user_metadata = payload.get("user_metadata", {})
+        
+        return UserInfo(
+            id=user_id,
+            email=payload.get("email"),
+            full_name=user_metadata.get("full_name")
+        )
     except jwt.ExpiredSignatureError:
         raise HTTPException(status_code=401, detail="토큰이 만료되었습니다")
     except jwt.InvalidTokenError as e:
         raise HTTPException(status_code=401, detail=f"유효하지 않은 토큰입니다: {str(e)}")
 
 
-@app.get("/api/plans")
+@app.get("/api/plans",
+         response_model=List[PlanModel],
+         summary="사용 가능한 요금제 목록 조회",
+         description="고객에게 제공되는 모든 활성 요금제 목록을 반환합니다. 이 정보를 사용하여 사용자에게 요금제 선택 화면을 보여줄 수 있습니다.")
 def list_available_plans():
     """
     고객에게 제공되는 활성 요금제 목록을 반환합니다.
@@ -325,15 +436,33 @@ async def get_raw_body(request: Request):
 
 
 # 빌링키 결제 처리 엔드포인트 (자동 정책 적용)
-@app.post("/api/billings")
+@app.post("/api/billings",
+          summary="빌링키로 구독 시작 또는 재개",
+          description="""새로운 빌링키(결제수단)를 등록하고 구독을 시작/재개합니다.
+          
+                      서버는 사용자의 상태를 자동으로 파악하여 다음 중 하나의 시나리오를 실행합니다.
+
+                      - **A) 신규 사용자**: 플랜에 명시된 트라이얼 기간을 시작하고, 기간 만료 후 자동 결제를 예약합니다.
+                      - **B) 구독 만료/없는 사용자**: 즉시 1회 결제를 실행하고, 다음 달부터 정기결제를 예약합니다.
+                      - **C) 구독을 취소했지만 혜택 기간이 남은 사용자**: 즉시 결제 없이, 남은 혜택 기간 만료일에 맞춰 새 결제수단으로 자동 결제를 예약하며 구독을 재개합니다.
+                      - **D) 이미 활성 구독 사용중**: 빌링키만 교체합니다.
+                      """,
+          responses={
+              200: {"description": "요청이 성공적으로 처리됨. 응답 `body`의 `type` 필드를 확인하여 결과를 처리하세요. (e.g., 'trial', 'immediate_with_recurring', 'resumed_with_new_key')"},
+              404: {"description": "요청한 `planId`가 존재하지 않음"},
+              500: {"description": "PortOne API 오류 또는 서버 내부 오류"}
+          })
 def process_billing_key_payment(
-    user_id: Annotated[str, Depends(get_user_from_jwt)],
-    billing_key: Annotated[str, Body(embed=True, alias="billingKey")],
-    plan_id: Annotated[int, Body(embed=True, alias="planId")],
+    user: Annotated[UserInfo, Depends(get_user_from_jwt)],
+    request_data: BillingsRequestModel,
 ):
     """빌링키를 이용한 자동 결제 API - 새로운 Entitlement 기반 로직"""
     
-    print(f"빌링키 결제 요청 - User ID: {user_id}, Plan ID: {plan_id}")
+    user_id = user.id
+    billing_key = request_data.billingKey
+    plan_id = request_data.planId
+
+    logger.info(f"빌링키 결제 요청 - User ID: {user_id}, Plan ID: {plan_id}")
     
     try:
         # 1. 요금제 정보 조회 및 검증
@@ -365,10 +494,10 @@ def process_billing_key_payment(
         else:
             # 트라이얼 사용했거나, 플랜이 트라이얼 미제공 -> 즉시 결제
             payment_id = generate_payment_id("payment")
-            return handle_existing_user_payment(user_id, billing_key, payment_id, plan)
+            return handle_existing_user_payment(user, billing_key, payment_id, plan)
             
     except Exception as e:
-        print(f"빌링키 결제 처리 중 예상치 못한 오류: {str(e)}")
+        logger.error(f"빌링키 결제 처리 중 예상치 못한 오류: {str(e)}")
         raise HTTPException(
             status_code=500, 
             detail=f"결제 처리 중 오류가 발생했습니다: {str(e)}"
@@ -376,7 +505,7 @@ def process_billing_key_payment(
 
 def resume_subscription_with_new_key(user_id: str, billing_key: str, plan: dict, entitlement: dict):
     """(NEW) 권한은 남았지만 구독이 취소된 사용자가 새 빌링키로 재개하는 경우"""
-    print(f"구독 재개 처리 (새 빌링키) - User ID: {user_id}")
+    logger.info(f"구독 재개 처리 (새 빌링키) - User ID: {user_id}")
     
     # 1. 새 빌링키 저장
     billing_key_id = db.save_billing_key(user_id, billing_key)
@@ -393,8 +522,8 @@ def resume_subscription_with_new_key(user_id: str, billing_key: str, plan: dict,
     )
 
     # 3. 남은 권한 만료일에 맞춰 PortOne 결제 새로 예약
-    expires_at = datetime.fromisoformat(entitlement['expires_at'].replace('Z', '+00:00'))
-    time_to_pay = expires_at.isoformat()
+    expires_at = datetime.fromisoformat(entitlement['expires_at'].replace('Z', '+00:00')).astimezone(KST)
+    time_to_pay = expires_at.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z')
     payment_id = generate_payment_id("recurring")
     
     schedule_result = create_payment_schedule(billing_key, payment_id, time_to_pay, plan)
@@ -415,7 +544,7 @@ def resume_subscription_with_new_key(user_id: str, billing_key: str, plan: dict,
 
 def handle_trial_user_payment(user_id: str, billing_key: str, plan: dict):
     """신규 사용자 트라이얼 처리: DB에서 트라이얼 기간 조회"""
-    print(f"신규 사용자 트라이얼 처리 - User ID: {user_id}")
+    logger.info(f"신규 사용자 트라이얼 처리 - User ID: {user_id}")
     
     trial_days = plan.get('trial_period_days', 0)
     if not (trial_days > 0 and plan.get('is_trial_allowed', True)):
@@ -449,10 +578,11 @@ def handle_trial_user_payment(user_id: str, billing_key: str, plan: dict):
             status_code=500,
             detail=f"트라이얼 결제 예약에 실패했습니다: {result['message']}"
         )
-
-def handle_existing_user_payment(user_id: str, billing_key: str, payment_id: str, plan: dict):
+    
+def handle_existing_user_payment(user: UserInfo, billing_key: str, payment_id: str, plan: dict):
     """기존 사용자 처리: 즉시 결제 + 1개월 후 정기결제"""
-    print(f"기존 사용자 즉시 결제 처리 - User ID: {user_id}")
+    user_id = user.id
+    logger.info(f"기존 사용자 즉시 결제 처리 - User ID: {user_id}")
     
     try:
         # 1. 즉시 결제 실행
@@ -463,9 +593,9 @@ def handle_existing_user_payment(user_id: str, billing_key: str, payment_id: str
             customer=portone.common.CustomerInput(
                 id=user_id,
                 name=portone.common.CustomerNameInput(
-                    full="고객명"
+                    full=user.full_name or "고객명" # JWT에서 이름 사용, 없으면 기본값
                 ),
-                email="customer@example.com"
+                email=user.email or "customer@example.com" # JWT에서 이메일 사용
             ),
             amount=portone.common.PaymentAmountInput(
                 total=plan['price']
@@ -481,18 +611,48 @@ def handle_existing_user_payment(user_id: str, billing_key: str, payment_id: str
             ]
         )
         
-        payment_store[payment_id] = Payment("PAID")
-        print(f"기존 사용자 즉시 결제 성공: {payment_response}")
+        logger.info(f"기존 사용자 즉시 결제 성공: {payment_response}")
         
         # 1.1. 결제 기록 DB에 저장 - 공통 함수 사용
         save_payment_record_with_status(payment_id, user_id, plan['price'], "PAID")
         
-        # 1.2. 구독 생성 (빌링키 정보 포함) - next_billing_date 계산해서 전달
-        next_billing_date = (datetime.now() + timedelta(days=30)).date().isoformat()
-        subscription_info = db.create_full_subscription(user_id, billing_key, next_billing_date, plan['id'])
+        # 1.2. 구독 생성 또는 재활성화 (빌링키 정보 포함) - next_billing_date 계산해서 전달
+        next_billing_date = (datetime.now(KST) + timedelta(days=30)).date().isoformat()
+
+        # 기존에 구독 기록이 있는지 확인하고, 있으면 업데이트, 없으면 생성
+        subscription = db.get_user_subscription_status(user_id)
+        if subscription:
+            # 기존 구독이 있다면 재활성화 (상태, 빌링키, 다음 결제일 등 업데이트)
+            # 이 함수는 내부적으로 새 빌링키를 저장하고, 기존 구독을 업데이트해야 합니다.
+            subscription_info = db.reactivate_subscription(
+                user_id=user_id,
+                billing_key=billing_key,
+                next_billing_date=next_billing_date,
+                plan_id=plan['id']
+            )
+        else:
+            # 구독 기록이 전혀 없다면 새로 생성
+            subscription_info = db.create_full_subscription(
+                user_id=user_id,
+                billing_key=billing_key,
+                next_billing_date=next_billing_date,
+                plan_id=plan['id']
+            )
         
         # 2. 1개월 후 정기 결제 예약 - 공통 함수 사용
         next_payment_schedule = create_scheduled_payment(billing_key, user_id, 30, "recurring", plan)
+        
+        # 추가된 로직: 생성된 스케줄 ID를 DB에 저장하여 추적 가능하도록 함
+        if next_payment_schedule and next_payment_schedule.get("success"):
+            schedule_id = next_payment_schedule.get("schedule_id")
+            sub_id = subscription_info.get("subscription_id") if subscription_info else None
+            
+            if schedule_id and sub_id:
+                db.update_subscription(
+                    subscription_id=sub_id,
+                    pg_schedule_id=schedule_id
+                )
+                logger.info(f"구독 정보에 다음 결제 스케줄(ID: {schedule_id})을 업데이트했습니다.")
         
         response_data = {
             "success": True,
@@ -521,19 +681,19 @@ def handle_existing_user_payment(user_id: str, billing_key: str, payment_id: str
         return response_data
         
     except portone.errors.InvalidRequestError as e:
-        print(f"즉시 결제 실패 - 잘못된 요청: {str(e)}")
+        logger.error(f"즉시 결제 실패 - 잘못된 요청: {str(e)}")
         save_payment_record_with_status(payment_id, user_id, plan['price'], "FAILED")
         raise HTTPException(status_code=400, detail=f"잘못된 결제 요청입니다: {str(e)}")
     except portone.errors.UnauthorizedError as e:
-        print(f"즉시 결제 실패 - 인증 오류: {str(e)}")
+        logger.error(f"즉시 결제 실패 - 인증 오류: {str(e)}")
         save_payment_record_with_status(payment_id, user_id, plan['price'], "FAILED")
         raise HTTPException(status_code=401, detail="결제 인증에 실패했습니다.")
     except portone.errors.BillingKeyNotFoundError as e:
-        print(f"즉시 결제 실패 - 빌링키 없음: {str(e)}")
+        logger.error(f"즉시 결제 실패 - 빌링키 없음: {str(e)}")
         save_payment_record_with_status(payment_id, user_id, plan['price'], "FAILED")
         raise HTTPException(status_code=404, detail="빌링키를 찾을 수 없습니다.")
     except portone.errors.BillingKeyAlreadyDeletedError as e:
-        print(f"즉시 결제 실패 - 빌링키 삭제됨: {str(e)}")
+        logger.error(f"즉시 결제 실패 - 빌링키 삭제됨: {str(e)}")
         save_payment_record_with_status(payment_id, user_id, plan['price'], "FAILED")
         raise HTTPException(status_code=410, detail="빌링키가 삭제되어 결제할 수 없습니다.")
 
@@ -554,7 +714,7 @@ def handle_active_user_update_billing_key(user_id: str, billing_key: str, plan_i
             raise Exception("구독 업데이트 실패")
 
     except Exception as e:
-        print(f"활성 구독 빌링키 업데이트 실패: {str(e)}")
+        logger.error(f"활성 구독 빌링키 업데이트 실패: {str(e)}")
         raise HTTPException(status_code=500, detail="빌링키 변경 중 오류가 발생했습니다.")
 
 # ==================== 웹훅 관련 함수들 ====================
@@ -563,17 +723,8 @@ class WebhookHandler:
     """웹훅 처리 공통 클래스"""
     
     @staticmethod
-    def update_payment_store(payment_id: str, status: str):
-        """결제 저장소 상태 업데이트 공통 함수"""
-        if payment_id in payment_store:
-            payment_store[payment_id].status = status
-        else:
-            payment_store[payment_id] = Payment(status)
-    
-    @staticmethod
     def process_payment_webhook(payment_id: str, status: str, failure_reason: str = None):
         """결제 웹훅 처리 공통 함수"""
-        WebhookHandler.update_payment_store(payment_id, status)
         db.update_payment_status(payment_id, status, failure_reason)
         
         # 결제 정보 조회 및 사용자별 처리
@@ -603,7 +754,7 @@ def receive_webhook(request: Request, body=Depends(get_raw_body)):
         timestamp = webhook_data.get("timestamp")
         data = webhook_data.get("data", {})
         
-        print(f"웹훅 수신 - Type: {event_type}, Timestamp: {timestamp}")
+        logger.info(f"웹훅 수신 - Type: {event_type}, Timestamp: {timestamp}")
         
         # 이벤트 타입별 처리
         if event_type == "Transaction.Paid":
@@ -638,15 +789,15 @@ def receive_webhook(request: Request, body=Depends(get_raw_body)):
             handle_billing_key_ready(data)
         else:
             # 알지 못하는 타입은 무시 (포트원 가이드라인에 따라)
-            print(f"알 수 없는 웹훅 타입 무시: {event_type}")
+            logger.warning(f"알 수 없는 웹훅 타입 무시: {event_type}")
         
         return "OK", 200
         
     except portone.webhook.WebhookVerificationError:
-        print("웹훅 검증 실패")
+        logger.error("웹훅 검증 실패")
         return "Bad Request", 400
     except Exception as e:
-        print(f"웹훅 처리 중 오류: {str(e)}")
+        logger.error(f"웹훅 처리 중 오류: {str(e)}")
         return "Internal Server Error", 500
 
 # 각 이벤트 타입별 핸들러 함수들 (간소화됨)
@@ -655,10 +806,18 @@ def handle_transaction_paid(data):
     payment_id = data.get("paymentId")
     transaction_id = data.get("transactionId")
     
-    print(f"결제 승인 - Payment ID: {payment_id}, Transaction ID: {transaction_id}")
+    logger.info(f"결제 승인 - Payment ID: {payment_id}, Transaction ID: {transaction_id}")
     
     # 공통 웹훅 처리 함수 사용
     WebhookHandler.process_payment_webhook(payment_id, "PAID")
+    
+    # 스케줄 히스토리에 완료 상태 기록
+    if payment_id.startswith("trial_first_") or payment_id.startswith("recurring_"):
+        db.update_payment_schedule_status(
+            payment_id,
+            "completed",
+            "PAYMENT_COMPLETED"
+        )
     
     # 예약 결제인 경우 다음 결제 자동 예약
     if payment_id.startswith("trial_first_") or payment_id.startswith("recurring_"):
@@ -676,30 +835,30 @@ def setup_recurring_payment(payment_id: str, webhook_data: dict):
             # 중요: 다음 결제를 예약하기 전, 사용자가 그 사이에 구독을 취소하지 않았는지 확인합니다.
             subscription = db.get_user_subscription(customer_id, include_details=True)
             if not subscription or subscription.get("status") != "active":
-                print(f"정기 결제 자동 예약 건너뜀: 사용자(ID: {customer_id})의 구독이 활성 상태가 아님 (상태: {subscription.get('status') if subscription else '없음'}).")
+                logger.warning(f"정기 결제 자동 예약 건너뜀: 사용자(ID: {customer_id})의 구독이 활성 상태가 아님 (상태: {subscription.get('status') if subscription else '없음'}).")
                 return
 
             plan = subscription.get('plans')
             if not plan:
-                print(f"정기 결제 자동 예약 실패: 구독에 연결된 요금제 정보를 찾을 수 없습니다. Subscription ID: {subscription['id']}")
+                logger.error(f"정기 결제 자동 예약 실패: 구독에 연결된 요금제 정보를 찾을 수 없습니다. Subscription ID: {subscription['id']}")
                 return
 
             # 다음 정기 결제 주기 결정 (베스트 프랙티스: 일정한 주기 유지)
             next_payment_date = calculate_next_monthly_payment_date()
-            days_until_next = (next_payment_date - datetime.now()).days
+            days_until_next = (next_payment_date - datetime.now(KST)).days
             
             # 공통 함수 사용하여 다음 정기 결제 예약
             result = create_scheduled_payment(billing_key, customer_id, days_until_next, "recurring", plan)
             
             if result["success"]:
-                print(f"정기 결제 다음 회차 예약 완료 - Schedule ID: {result['schedule_id']}")
+                logger.info(f"정기 결제 다음 회차 예약 완료 - Schedule ID: {result['schedule_id']}")
             else:
-                print(f"정기 결제 다음 회차 예약 실패: {result['message']}")
+                logger.error(f"정기 결제 다음 회차 예약 실패: {result['message']}")
         else:
-            print(f"정기 결제 자동 예약 실패 - 필요한 정보 누락")
+            logger.warning(f"정기 결제 자동 예약 실패 - 필요한 정보 누락")
     
     except Exception as e:
-        print(f"정기 결제 자동 예약 중 오류: {str(e)}")
+        logger.error(f"정기 결제 자동 예약 중 오류: {str(e)}")
 
 def handle_transaction_failed(data):
     """결제 실패 처리"""
@@ -707,7 +866,7 @@ def handle_transaction_failed(data):
     transaction_id = data.get("transactionId")
     failure_reason = data.get("failureReason", "Unknown failure")
     
-    print(f"결제 실패 - Payment ID: {payment_id}, Transaction ID: {transaction_id}")
+    logger.info(f"결제 실패 - Payment ID: {payment_id}, Transaction ID: {transaction_id}")
     
     # 공통 웹훅 처리 함수 사용
     WebhookHandler.process_payment_webhook(payment_id, "FAILED", failure_reason)
@@ -717,84 +876,82 @@ def handle_transaction_cancelled(data):
     payment_id = data.get("paymentId")
     cancellation_id = data.get("cancellationId")
     
-    print(f"결제 취소 - Payment ID: {payment_id}, Cancellation ID: {cancellation_id}")
-    
-    WebhookHandler.update_payment_store(payment_id, "CANCELLED")
+    logger.info(f"결제 취소 - Payment ID: {payment_id}, Cancellation ID: {cancellation_id}")
+    WebhookHandler.process_payment_webhook(payment_id, "CANCELLED")
 
 def handle_transaction_partial_cancelled(data):
     """부분 취소 처리"""
     payment_id = data.get("paymentId")
     cancellation_id = data.get("cancellationId")
     
-    print(f"부분 취소 - Payment ID: {payment_id}, Cancellation ID: {cancellation_id}")
+    logger.info(f"부분 취소 - Payment ID: {payment_id}, Cancellation ID: {cancellation_id}")
 
 def handle_transaction_ready(data):
     """결제창 열림 처리"""
     payment_id = data.get("paymentId")
-    print(f"결제창 열림 - Payment ID: {payment_id}")
+    logger.info(f"결제창 열림 - Payment ID: {payment_id}")
 
 def handle_virtual_account_issued(data):
     """가상계좌 발급 처리"""
     payment_id = data.get("paymentId")
-    print(f"가상계좌 발급 - Payment ID: {payment_id}")
+    logger.info(f"가상계좌 발급 - Payment ID: {payment_id}")
 
 def handle_pay_pending(data):
     """결제 승인 대기 처리"""
     payment_id = data.get("paymentId")
-    print(f"결제 승인 대기 - Payment ID: {payment_id}")
-    
-    WebhookHandler.update_payment_store(payment_id, "PENDING")
+    logger.info(f"결제 승인 대기 - Payment ID: {payment_id}")
+    WebhookHandler.process_payment_webhook(payment_id, "PENDING")
 
 def handle_cancel_pending(data):
     """취소 대기 처리"""
     payment_id = data.get("paymentId")
-    print(f"취소 대기 - Payment ID: {payment_id}")
+    logger.info(f"취소 대기 - Payment ID: {payment_id}")
 
 def handle_dispute_created(data):
     """분쟁 발생 처리"""
     payment_id = data.get("paymentId")
-    print(f"분쟁 발생 - Payment ID: {payment_id}")
+    logger.info(f"분쟁 발생 - Payment ID: {payment_id}")
 
 def handle_dispute_resolved(data):
     """분쟁 해소 처리"""
     payment_id = data.get("paymentId")
-    print(f"분쟁 해소 - Payment ID: {payment_id}")
+    logger.info(f"분쟁 해소 - Payment ID: {payment_id}")
 
 def handle_billing_key_issued(data):
     """빌링키 발급 처리"""
     billing_key = data.get("billingKey")
     store_id = data.get("storeId")
     
-    print(f"빌링키 발급 완료 - Billing Key: {billing_key}")
+    logger.info(f"빌링키 발급 완료 - Billing Key: {billing_key}")
 
 def handle_billing_key_failed(data):
     """빌링키 발급 실패 처리"""
     store_id = data.get("storeId")
-    print(f"빌링키 발급 실패 - Store ID: {store_id}")
+    logger.info(f"빌링키 발급 실패 - Store ID: {store_id}")
 
 def handle_billing_key_deleted(data):
     """빌링키 삭제 처리"""
     billing_key = data.get("billingKey")
-    print(f"빌링키 삭제 - Billing Key: {billing_key}")
+    logger.info(f"빌링키 삭제 - Billing Key: {billing_key}")
 
 def handle_billing_key_updated(data):
     """빌링키 업데이트 처리"""
     billing_key = data.get("billingKey")
-    print(f"빌링키 업데이트 - Billing Key: {billing_key}")
+    logger.info(f"빌링키 업데이트 - Billing Key: {billing_key}")
 
 def handle_billing_key_ready(data):
     """빌링키 발급창 열림 처리"""
     store_id = data.get("storeId")
-    print(f"빌링키 발급창 열림 - Store ID: {store_id}")
+    logger.info(f"빌링키 발급창 열림 - Store ID: {store_id}")
 
 # 결제 예약 취소 엔드포인트
 @app.post("/api/payment-schedule/cancel")
 def cancel_payment_schedule_endpoint(
     schedule_id: Annotated[str, Body(embed=True, alias="scheduleId")],
-    user_id: Annotated[str, Depends(get_user_from_jwt)]
+    user: Annotated[UserInfo, Depends(get_user_from_jwt)]
 ):
     """결제 예약 취소 API"""
-    print(f"결제 예약 취소 요청 - User ID: {user_id}, Schedule ID: {schedule_id}")
+    logger.info(f"결제 예약 취소 요청 - User ID: {user.id}, Schedule ID: {schedule_id}")
     
     result = cancel_payment_schedule(schedule_id)
     
@@ -817,20 +974,8 @@ def cancel_payment_schedule_endpoint(
         else:
             raise HTTPException(status_code=500, detail=result["message"])
 
-# TODO: 알림 관련 헬퍼 함수들 (구현 필요)
-def send_next_payment_notification(user_id: str, next_payment_time: str):
-    """다음 결제 예약 알림 발송"""
-    pass
 
-def notify_admin_recurring_payment_failure(user_id: str, payment_id: str, error_message: str):
-    """정기 결제 실패 시 관리자 알림"""
-    pass
-
-def send_payment_failure_notification(user_id: str, payment_id: str, error_message: str):
-    """결제 실패 알림 발송"""
-    pass
-
-# TODO: 결제 재시도 로직 (베스트 프랙티스)
+# 결제 재시도 로직 (베스트 프랙티스)
 def setup_payment_retry(billing_key: str, user_id: str, failed_payment_id: str, retry_count: int = 0):
     """결제 실패 시 재시도 설정"""
     # 베스트 프랙티스: 지수 백오프로 재시도 간격 증가
@@ -841,11 +986,11 @@ def setup_payment_retry(billing_key: str, user_id: str, failed_payment_id: str, 
         result = create_scheduled_payment(billing_key, user_id, days_offset, f"retry_{retry_count + 1}")
         
         if result["success"]:
-            print(f"결제 재시도 예약 완료 - Schedule ID: {result['schedule_id']}, 재시도 횟수: {retry_count + 1}")
+            logger.info(f"결제 재시도 예약 완료 - Schedule ID: {result['schedule_id']}, 재시도 횟수: {retry_count + 1}")
         else:
-            print(f"결제 재시도 예약 실패: {result['message']}")
+            logger.error(f"결제 재시도 예약 실패: {result['message']}")
     else:
-        print(f"최대 재시도 횟수 초과 - User ID: {user_id}, Payment ID: {failed_payment_id}")
+        logger.warning(f"최대 재시도 횟수 초과 - User ID: {user_id}, Payment ID: {failed_payment_id}")
 
 async def get_billing_key_with_payment_id_async(payment_id):
     # 페이먼트 아이디로 빌링키 조회 (subscription 테이블에서 조회)
@@ -868,25 +1013,44 @@ def create_payment_schedule(billing_key, payment_id, time_to_pay, plan: dict):
         time_to_pay=time_to_pay
     )
     
+    # PortOne이 반환한 실제 schedule_id 추출 (안전하게)
+    actual_schedule_id = None
+    try:
+        if hasattr(response, 'schedule') and response.schedule:
+            # response.schedule이 객체인 경우
+            if hasattr(response.schedule, 'id'):
+                actual_schedule_id = response.schedule.id
+            # response.schedule이 딕셔너리인 경우
+            elif isinstance(response.schedule, dict):
+                actual_schedule_id = response.schedule.get('id')
+    except Exception as e:
+        logger.warning(f"actual_schedule_id 추출 중 오류 (무시됨): {e}")
+    
     # 성공 케이스 (200 OK)
     return {
         "success": True,
         "message": "결제 예약이 성공적으로 생성되었습니다.",
         "schedule": response.schedule,
-        "payment_id": payment_id
+        "payment_id": payment_id,
+        "actual_schedule_id": actual_schedule_id  # 실제 PortOne schedule ID 추가
     }
 
 @handle_portone_errors
-def cancel_payment_schedule(payment_id):
-    """결제 예약 취소 함수 (데코레이터로 예외 처리 통합)"""
-    portone_client.payment_schedule.revoke_payment_schedules(schedule_ids=[payment_id])
+def cancel_payment_schedule_by_id(schedule_id):
+    """결제 예약 취소 함수 - 실제 schedule_id 사용 (데코레이터로 예외 처리 통합)"""
+    portone_client.payment_schedule.revoke_payment_schedules(schedule_ids=[schedule_id])
     
     # API 호출이 예외를 발생시키지 않으면 성공으로 간주
     return {
         "success": True,
         "message": "결제 예약 취소 요청이 성공적으로 처리되었습니다.",
-        "revoked_schedule_id": payment_id
+        "revoked_schedule_id": schedule_id
     }
+
+# 기존 함수명 유지 (하위 호환성)
+def cancel_payment_schedule(payment_id):
+    """legacy: payment_id로 취소 시도 (실제로는 schedule_id여야 함)"""
+    return cancel_payment_schedule_by_id(payment_id)
 
 # ==================== NEW: 구독 취소/재개 & 빌링키 삭제 관련 공통 헬퍼 ====================
 
@@ -912,17 +1076,46 @@ def delete_billing_key_pg(billing_key: str):
 
 # ==================== NEW: 구독 취소 / 재개 / 빌링키 삭제 엔드포인트 ====================
 
-@app.get("/api/subscription/status")
-def get_subscription_status(user_id: Annotated[str, Depends(get_user_from_jwt)]):
+@app.get("/api/subscription/status",
+         response_model=SubscriptionStatusModel,
+         summary="현재 구독 상태 조회",
+         description="""현재 로그인한 사용자의 가장 최신 구독 정보를 조회합니다.
+         
+'canceled' 상태는 사용자가 구독을 취소했지만, `next_billing_date` (만료일)까지는 서비스를 계속 이용할 수 있음을 의미합니다.
+프론트엔드에서는 이 정보를 바탕으로 "구독 관리", "구독 재개", "새 구독 시작" 등의 버튼을 적절히 노출해야 합니다.
+         """,
+         responses={
+            404: {"description": "사용자의 구독 정보를 찾을 수 없음. (한 번도 구독한 적 없는 사용자)"}
+         })
+def get_subscription_status(user: Annotated[UserInfo, Depends(get_user_from_jwt)]):
     """
     현재 사용자의 구독 상태를 조회합니다.
     가장 최근의 구독 정보를 반환하며, 구독이 없는 경우 404 에러를 반환합니다.
     """
-    subscription = db.get_user_subscription_status(user_id)
+    subscription = db.get_user_subscription_status(user.id)
     if not subscription:
         raise HTTPException(status_code=404, detail="구독 정보를 찾을 수 없습니다.")
     
     # 필요한 정보만 선별하여 반환 (민감 정보 제외)
+    
+    # has_billing_key 로직 개선: 더 안전하고 명확한 처리
+    billing_key_id = subscription.get("billing_key_id")
+    billing_keys_info = subscription.get("billing_keys")
+    
+    # billing_key_id가 있고, 해당 빌링키가 삭제되지 않았으면 True
+    has_billing_key = False
+    if billing_key_id:
+        if billing_keys_info is None:
+            # LEFT JOIN 결과가 None인 경우 - 실제 DB에서 빌링키 상태 확인
+            billing_key_record = db.get_billing_key_for_user(billing_key_id, user.id)
+            has_billing_key = bool(billing_key_record and not billing_key_record.get("deleted_at"))
+        elif isinstance(billing_keys_info, dict):
+            # 빌링키 정보가 딕셔너리로 존재하는 경우
+            has_billing_key = not billing_keys_info.get("deleted_at")
+        else:
+            # 예상치 못한 데이터 타입인 경우 안전하게 False
+            has_billing_key = False
+    
     return {
         "status": subscription.get("status"),
         "plan_name": subscription.get("plans", {}).get("name") if subscription.get("plans") else None,
@@ -931,12 +1124,22 @@ def get_subscription_status(user_id: Annotated[str, Depends(get_user_from_jwt)])
         "started_at": subscription.get("started_at"),
         "next_billing_date": subscription.get("next_billing_date"),
         "canceled_at": subscription.get("canceled_at"),
-        "has_billing_key": bool(subscription.get("billing_key_id") and not subscription.get("billing_keys", {}).get("deleted_at")),
+        "has_billing_key": has_billing_key,
         "billing_key_id": subscription.get("billing_key_id"),
     }
 
-@app.post("/api/subscription/cancel")
-def cancel_subscription(user_id: Annotated[str, Depends(get_user_from_jwt)]):
+@app.post("/api/subscription/cancel",
+          response_model=GeneralSuccessResponse,
+          summary="구독 취소 (다음 결제 중단)",
+          description="""활성 상태인 구독의 다음 결제를 중단하고, 구독을 'canceled' 상태로 변경합니다.
+          
+정책에 따라, 사용자는 이미 결제한 기간의 만료일(`next_billing_date`)까지 서비스를 계속 이용할 수 있습니다.
+이 API는 결제 수단(빌링키)을 삭제하지 않습니다.
+          """,
+          responses={
+              400: {"description": "취소할 활성 구독이 없음"}
+          })
+def cancel_subscription(user: Annotated[UserInfo, Depends(get_user_from_jwt)]):
     """구독 취소 API (정책: 만료일까지 사용 가능)
 
     사용자의 활성 구독에 대해 다음 정기 결제 예약을 취소합니다.
@@ -947,30 +1150,114 @@ def cancel_subscription(user_id: Annotated[str, Depends(get_user_from_jwt)]):
         HTTPException(400): 활성 구독이 없는 경우.
         HTTPException(500): PortOne에서 결제 예약 취소에 실패한 경우.
     """
+    user_id = user.id
     # 1. 사용자의 활성 구독 정보 조회
     subscription = db.get_user_subscription(user_id)
     if not subscription:
         raise HTTPException(status_code=400, detail="취소할 활성 구독이 없습니다.")
 
+    # --- 히스토리 기록 추가 ---
+    db.log_subscription_history(
+        subscription_id=subscription["id"],
+        user_id=user_id,
+        plan_id=subscription.get("plan_id"),
+        previous_status=subscription.get("status"),
+        new_status="canceled",
+        reason="USER_CANCELLED"
+    )
+    # --- 히스토리 기록 끝 ---
+
     schedule_id_to_cancel = subscription.get("pg_schedule_id")
 
     # 2. 데이터베이스의 구독 상태를 먼저 업데이트 (Source of Truth)
-    #    - status: 'canceled', pg_schedule_id: NULL로 설정하여 즉시 비활성화
+    #    - status: 'canceled', canceled_at 설정 (pg_schedule_id는 유지)
     db.update_subscription(
         subscription_id=subscription["id"],
         status="canceled",
-        canceled_at=datetime.now(timezone.utc).isoformat(),
-        pg_schedule_id=None,
+        canceled_at=datetime.now(KST).isoformat(),
+        # pg_schedule_id는 NULL로 설정하지 않음 - 히스토리 추적을 위해 유지
     )
 
-    # 3. PortOne에 예약된 다음 결제(스케줄)가 있으면 취소 시도 (Side Effect)
+    # 3. 스케줄 히스토리에 취소 상태 기록
     if schedule_id_to_cancel:
+        # 구독에 연결된 모든 활성 스케줄을 취소 상태로 업데이트
+        canceled_count = db.cancel_all_active_schedules_for_subscription(
+            subscription["id"], 
+            "USER_CANCELLED"
+        )
+        logger.info(f"구독 취소로 인해 {canceled_count}개의 스케줄이 취소되었습니다.")
+
+    # 3.5. DB에서 해당 구독의 실제 스케줄 ID들도 조회하여 취소
+    db_schedule_ids = db.get_active_schedule_ids_for_subscription(subscription["id"])
+    if db_schedule_ids:
+        logger.info(f"DB에서 조회한 {len(db_schedule_ids)}개의 스케줄도 취소합니다: {db_schedule_ids}")
+        for schedule_id in db_schedule_ids:
+            cancel_result = cancel_payment_schedule_by_id(schedule_id)
+            if cancel_result["success"]:
+                logger.info(f"DB 조회 스케줄 {schedule_id} 취소 성공")
+            else:
+                logger.warning(f"DB 조회 스케줄 {schedule_id} 취소 실패: {cancel_result.get('message')}")
+
+    # 4. PortOne에서 해당 빌링키의 모든 미래 스케줄 조회 및 취소 (portone_util.py 로직 적용)
+    if subscription.get("billing_key_id"):
+        billing_key_info = db.get_billing_key_for_user(subscription["billing_key_id"], user_id)
+        if billing_key_info and billing_key_info.get("billing_key"):
+            billing_key = billing_key_info["billing_key"]
+            
+            # 오늘부터 한 달 후까지의 미래 스케줄 조회 (portone_util.py와 동일한 로직)
+            today = datetime.now(KST)
+            one_month_later = today + timedelta(days=40)
+            
+            try:
+                # PortOne API로 빌링키의 미래 스케줄 조회
+                url = "https://api.portone.io/payment-schedules"
+                headers = {
+                    "Content-Type": "application/json",
+                    "Authorization": f"PortOne {os.environ['PORTONE_V2_API_KEY_SECRET']}"
+                }
+                payload = {
+                    "page": {"size": 100},
+                    "filter": {
+                        "billingKey": billing_key,
+                        "isForTest": PORTONE_IS_FOR_TEST,
+                        "from": today.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "until": one_month_later.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    }
+                }
+                
+                response = requests.get(url, headers=headers, json=payload)
+                response.raise_for_status()
+                schedule_data = response.json()
+                
+                # 찾은 모든 스케줄 취소
+                if schedule_data.get('items'):
+                    schedule_ids = [schedule['id'] for schedule in schedule_data['items']]
+                    logger.info(f"PortOne에서 {len(schedule_ids)}개의 미래 스케줄을 찾아 취소합니다: {schedule_ids}")
+                    
+                    for schedule_id in schedule_ids:
+                        cancel_result = cancel_payment_schedule_by_id(schedule_id)  # 실제 schedule_id 사용
+                        if cancel_result["success"]:
+                            logger.info(f"스케줄 {schedule_id} 취소 성공")
+                        else:
+                            logger.warning(f"스케줄 {schedule_id} 취소 실패: {cancel_result.get('message')}")
+                else:
+                    logger.info("PortOne에서 취소할 미래 스케줄을 찾지 못했습니다.")
+                    
+            except Exception as e:
+                logger.error(f"PortOne 스케줄 조회/취소 중 오류: {str(e)}")
+
+    # 5. 기존 로직도 유지 (혹시 DB에만 저장된 스케줄이 있을 경우)
+    if schedule_id_to_cancel:
+        # 주의: 이것은 실제로는 payment_id일 가능성이 높음
+        logger.info(f"DB에 저장된 ID로 취소 시도: {schedule_id_to_cancel} (payment_id일 수 있음)")
         result = cancel_payment_schedule(schedule_id_to_cancel)
         if not result["success"]:
             # PortOne 취소가 실패하더라도 DB는 이미 업데이트되었으므로,
             # 전체를 실패시키지 않고 경고만 로깅한다.
-            print(f"경고: DB 구독 취소는 성공했으나, PortOne 스케줄(ID: {schedule_id_to_cancel}) 취소에 실패했습니다. "
+            logger.warning(f"경고: DB 구독 취소는 성공했으나, PortOne 스케줄(ID: {schedule_id_to_cancel}) 취소에 실패했습니다. "
                   f"오류: {result.get('message')}. (수동 확인 필요)")
+        else:
+            logger.info(f"DB 저장 ID로 스케줄 취소 성공: {schedule_id_to_cancel}")
     
     return {
         "success": True,
@@ -978,17 +1265,29 @@ def cancel_subscription(user_id: Annotated[str, Depends(get_user_from_jwt)]):
     }
 
 
-@app.post("/api/subscription/resume")
-def resume_subscription(user_id: Annotated[str, Depends(get_user_from_jwt)]):
+@app.post("/api/subscription/resume",
+          response_model=ResumeSuccessResponse,
+          summary="취소한 구독 재개",
+          description="""'canceled' 상태의 구독을 다시 'active'로 변경하고, 다음 결제일에 맞춰 새로운 결제 예약을 생성합니다.
+          
+이 API는 사용자가 이전에 등록했던 결제 수단을 그대로 사용하여 구독을 재개할 때 사용합니다.
+만약 다른 카드로 구독을 재개하려면 이 API 대신 `/api/billings`를 호출해야 합니다.
+          """,
+          responses={
+              400: {"description": "재개할 수 있는 'canceled' 상태의 구독이 없거나, 연결된 결제수단이 없는 경우"},
+              500: {"description": "PortOne 결제 예약 실패 등 서버 내부 오류"}
+          })
+def resume_subscription(user: Annotated[UserInfo, Depends(get_user_from_jwt)]):
     """취소된 구독 재개 API
 
     'canceled' 상태의 구독을 다시 'active'로 변경하고, 다음 결제일에 맞춰
     새로운 결제 예약을 생성합니다.
 
     Raises:
-        HTTPException(400): 재개할 구독이 없거나, 구독에 연결된 빌링키가 없는 경우.
+        HTTPException(400): 재개할 수 있는 'canceled' 상태의 구독이 없거나, 연결된 결제수단이 없는 경우.
         HTTPException(500): 다음 결제일 정보가 없거나, PortOne 예약 생성에 실패한 경우.
     """
+    user_id = user.id
     # 1. 취소된 구독 정보 확인 (가장 최신 기록 사용)
     subscription = db.get_user_subscription_status(user_id)
     if not subscription or subscription['status'] != 'canceled':
@@ -1009,9 +1308,9 @@ def resume_subscription(user_id: Annotated[str, Depends(get_user_from_jwt)]):
     next_billing_date = None
 
     if trial_ends_at_str:
-        trial_ends_at_dt = datetime.fromisoformat(trial_ends_at_str)
+        trial_ends_at_dt = datetime.fromisoformat(trial_ends_at_str).astimezone(KST)
         # UTC 시간과 비교하기 위해 현재 시간도 UTC로 통일
-        if trial_ends_at_dt > datetime.now(timezone.utc):
+        if trial_ends_at_dt > datetime.now(KST):
             # 트라이얼 기간 내에 재개하는 경우, 다음 결제일은 트라이얼 종료일
             next_billing_date = trial_ends_at_dt
 
@@ -1023,7 +1322,7 @@ def resume_subscription(user_id: Annotated[str, Depends(get_user_from_jwt)]):
     # 3. PortOne 결제 예약 (저수준 API 직접 호출)
     payment_id = generate_payment_id("recurring")
     # Portone API는 'Z'로 끝나는 UTC 시간을 요구
-    time_to_pay = next_billing_date.isoformat().replace('+00:00', 'Z')
+    time_to_pay = next_billing_date.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z')
     
     schedule_result = create_payment_schedule(
         billing_key=billing_key_info["billing_key"],
@@ -1050,27 +1349,61 @@ def resume_subscription(user_id: Annotated[str, Depends(get_user_from_jwt)]):
             cancel_payment_schedule(payment_id)
         raise HTTPException(status_code=500, detail="구독 재개 중 데이터베이스 오류가 발생했습니다.")
 
+    # 스케줄 히스토리에 기록
+    db.create_payment_schedule_record(
+        subscription_id=subscription['id'],
+        user_id=user_id,
+        pg_schedule_id=payment_id,
+        scheduled_time=next_billing_date,
+        plan_id=plan.get("id"),
+        reason="SUBSCRIPTION_RESUMED",
+        actual_schedule_id=schedule_result.get("actual_schedule_id")  # PortOne이 반환한 실제 schedule_id 추가
+    )
+
+    # --- 히스토리 기록 추가 ---
+    db.log_subscription_history(
+        subscription_id=subscription['id'],
+        user_id=user_id,
+        plan_id=plan.get("id"),
+        previous_status=subscription.get("status"), # 'canceled'
+        new_status="active",
+        reason="USER_RESUMED"
+    )
+    # --- 히스토리 기록 끝 ---
+
     return {"success": True, "message": "구독이 성공적으로 재개되었습니다.", "next_billing_date": next_billing_date.date().isoformat()}
 
-@app.delete("/api/billing-keys/{billing_key_id}")
+@app.delete("/api/billing-keys/{billing_key_id}",
+            response_model=DeleteBillingKeyResponse,
+            summary="결제 수단(빌링키) 삭제",
+            description="""사용자의 결제 수단을 PortOne과 데이터베이스에서 모두 삭제합니다.
+안전성을 위해, 'active' 상태의 구독이 없을 때만 삭제가 가능합니다. 
+만약 활성 구독이 있다면, 먼저 `/api/subscription/cancel`을 호출하여 구독을 취소해야 합니다.
+            """,
+            responses={
+                400: {"description": "구독이 활성 상태일 때 삭제를 시도한 경우"},
+                404: {"description": "해당 `billing_key_id`를 찾을 수 없거나, 현재 사용자의 소유가 아닌 경우"},
+                500: {"description": "PortOne API 호출 실패 등 서버 내부 오류"}
+            })
 def delete_billing_key_endpoint(
     billing_key_id: str,
-    user_id: Annotated[str, Depends(get_user_from_jwt)],
+    user: Annotated[UserInfo, Depends(get_user_from_jwt)],
 ):
     """빌링키 삭제 API
 
     사용자의 결제 수단(빌링키)을 PortOne과 데이터베이스에서 모두 삭제합니다.
-    안전성을 위해, 활성 구독이 없는 경우에만 삭제가 가능합니다.
+    안전성을 위해, 'active' 상태의 구독이 없을 때만 삭제가 가능합니다.
 
     Args:
         billing_key_id (str): 삭제할 빌링키의 데이터베이스 ID.
-        user_id (Annotated[str, Depends(get_user_from_jwt)]): JWT 토큰에서 추출된 사용자 ID.
+        user (Annotated[UserInfo, Depends(get_user_from_jwt)]): JWT 토큰에서 추출된 사용자 정보.
 
     Raises:
         HTTPException(400): 활성 구독이 존재하는 경우.
         HTTPException(404): 빌링키 ID가 존재하지 않거나, 현재 사용자의 소유가 아닌 경우.
         HTTPException(500): PortOne API 호출에 실패한 경우.
     """
+    user_id = user.id
     # 1. 사용자의 최신 구독 상태 확인
     subscription_info = db.get_user_subscription_status(user_id)
 
@@ -1081,26 +1414,37 @@ def delete_billing_key_endpoint(
             detail="구독이 활성 상태인 경우 빌링키를 삭제할 수 없습니다. 먼저 구독을 취소하세요."
         )
 
-    # 1b. 구독 상태와 무관하게, 남아있는 결제 예약이 있다면 먼저 취소.
-    schedule_id_to_cancel = subscription_info.get("pg_schedule_id") if subscription_info else None
-    if schedule_id_to_cancel:
-        print(f"빌링키 삭제 전, 연결된 결제 예약(ID: {schedule_id_to_cancel})을 먼저 취소합니다.")
-        cancel_result = cancel_payment_schedule(schedule_id_to_cancel)
-        
-        if not cancel_result["success"]:
-            # 이미 취소되었거나, 찾을 수 없는 등의 '안전한' 오류는 무시하고 진행
-            acceptable_errors = [
-                "PAYMENT_SCHEDULE_NOT_FOUND",
-                "PAYMENT_SCHEDULE_ALREADY_PROCESSED",
-                "PAYMENT_SCHEDULE_ALREADY_REVOKED",
-                "PARTIAL_SUCCESS"
-            ]
-            if cancel_result.get("error_type") not in acceptable_errors:
-                 # 그 외 실제 오류는 실패 처리
-                 raise HTTPException(status_code=500, detail=f"연결된 결제 스케줄 취소 실패: {cancel_result['message']}")
-            else:
-                 print(f"결제 스케줄은 이미 비활성 상태({cancel_result.get('error_type')})이므로, 빌링키 삭제를 계속합니다.")
-
+    # 1b. 스케줄 히스토리에서 활성 스케줄들을 조회해서 정리
+    active_schedule_ids = db.get_schedule_ids_for_cleanup(user_id)
+    
+    # 활성 스케줄들을 먼저 히스토리에서 취소 상태로 업데이트
+    if active_schedule_ids:
+        logger.info(f"빌링키 삭제 전, {len(active_schedule_ids)}개 활성 스케줄을 정리합니다.")
+        for schedule_id in active_schedule_ids:
+            # 히스토리에서 취소 상태로 업데이트
+            db.update_payment_schedule_status(
+                schedule_id, 
+                "canceled", 
+                "BILLING_KEY_DELETED"
+            )
+            
+            # PortOne에서도 취소 시도
+            cancel_result = cancel_payment_schedule(schedule_id)
+            if not cancel_result["success"]:
+                # 이미 취소되었거나, 찾을 수 없는 등의 '안전한' 오류는 무시하고 진행
+                acceptable_errors = [
+                    "PAYMENT_SCHEDULE_NOT_FOUND",
+                    "PAYMENT_SCHEDULE_ALREADY_PROCESSED",
+                    "PAYMENT_SCHEDULE_ALREADY_REVOKED"
+                ]
+                if cancel_result.get("error_type") not in acceptable_errors:
+                    # 그 외 실제 오류는 실패 처리
+                    raise HTTPException(
+                        status_code=500, 
+                        detail=f"스케줄(ID: {schedule_id}) 취소 실패: {cancel_result['message']}"
+                    )
+                else:
+                    logger.info(f"스케줄 {schedule_id}은 이미 비활성 상태({cancel_result.get('error_type')})입니다.")
 
     # 2. (보안) 삭제하려는 빌링키가 현재 토큰의 사용자 소유인지 확인
     billing_key_record = db.get_billing_key_for_user(billing_key_id, user_id)
@@ -1115,7 +1459,7 @@ def delete_billing_key_endpoint(
         # PortOne에서 이미 삭제되었거나 찾을 수 없는 경우는 '성공'으로 간주하고 DB 동기화 진행
         acceptable_errors = ["BILLING_KEY_NOT_FOUND", "BILLING_KEY_ALREADY_DELETED"]
         if result.get("error_type") in acceptable_errors:
-            print(f"PortOne 빌링키는 이미 존재하지 않음 (오류: {result.get('error_type')}). DB 상태를 동기화합니다.")
+            logger.warning(f"PortOne 빌링키는 이미 존재하지 않음 (오류: {result.get('error_type')}). DB 상태를 동기화합니다.")
         else:
             # 그 외의 실제 오류는 실패로 처리
             raise HTTPException(status_code=500, detail=f"PortOne 빌링키 삭제 실패: {result.get('message', '알 수 없는 오류')}")
