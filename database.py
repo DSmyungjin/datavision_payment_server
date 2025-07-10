@@ -319,6 +319,26 @@ def get_user_subscription_status(user_id: str) -> Optional[Dict]:
 # 2. 빌링키 관리 (분리된 책임)
 # =============================================================================
 
+def get_billing_key_by_key(billing_key: str) -> Optional[Dict]:
+    """
+    빌링키 값으로 빌링키 정보 조회 (관리자 권한 - RLS 우회)
+    """
+    try:
+        response = (
+            admin_supabase.table("billing_keys")
+            .select("*")
+            .eq("billing_key", billing_key)
+            .is_("deleted_at", "null")
+            .limit(1)
+            .execute()
+        )
+        
+        return response.data[0] if response.data else None
+        
+    except Exception as e:
+        logging.error(f"빌링키 조회 중 오류: {str(e)}")
+        return None
+
 def save_billing_key(user_id: str, billing_key: str, provider: str = 'portone') -> Optional[int]:
     """
     빌링키 저장 (관리자 권한 - RLS 우회)
@@ -762,19 +782,26 @@ def get_active_schedules(user_id: str) -> List[Dict]:
 # =============================================================================
 
 def is_payment_already_processed(payment_id: str) -> bool:
+    """이미 처리된 결제인지 확인합니다."""
+    # save_payment_record_safely가 멱등성을 보장하므로, 이 함수 대신 save_payment_record_safely를 직접 사용하는 것을 권장.
+    response = admin_supabase.table('payments').select('id').eq('pg_payment_id', payment_id).execute()
+    return bool(response.data)
+
+def get_payment_by_id(payment_id: str) -> Optional[Dict]:
     """
-    결제가 이미 처리되었는지 확인
+    payment_id로 결제 기록을 조회합니다.
     """
     try:
-        response = admin_supabase.table('payments').select('id, status').eq('pg_payment_id', payment_id).execute()
-        return len(response.data) > 0
+        response = admin_supabase.table('payments').select('*').eq('pg_payment_id', payment_id).limit(1).execute()
+        return response.data[0] if response.data else None
     except Exception as e:
-        logging.error(f"결제 처리 이력 확인 중 오류: {str(e)}")
-        return False
+        logging.error(f"결제 기록 조회 중 오류 (ID: {payment_id}): {str(e)}")
+        return None
 
 def save_payment_record(payment_id: str, user_id: str, amount: int, status: str) -> bool:
     """
-    결제 기록 저장 (관리자 권한 - RLS 우회) - 중복 방지
+    결제 기록을 데이터베이스에 저장합니다.
+    (주의: 이 함수는 멱등성을 보장하지 않으므로 save_payment_record_safely 사용을 권장)
     """
     try:
         # 중복 결제 처리 방지 - 멱등성 보장
@@ -829,72 +856,62 @@ def save_payment_record(payment_id: str, user_id: str, amount: int, status: str)
 def save_payment_record_safely(payment_id: str, user_id: str, amount: int, status: str, 
                               operation_context: str = "manual") -> Dict:
     """
-    안전한 결제 기록 저장 (상세한 결과 반환)
+    결제 기록을 멱등성을 보장하며 안전하게 저장/업데이트합니다.
     
+    1.  `pg_payment_id`로 기존 결제 기록을 확인합니다.
+    2.  - 없으면: 새로운 결제 기록을 생성합니다.
+    3.  - 있으면: 상태(status)가 다를 경우에만 업데이트합니다.
+    4.  결과(생성, 업데이트, 중복)를 반환합니다.
+
     Args:
-        payment_id: 결제 ID
-        user_id: 사용자 ID  
-        amount: 결제 금액 (원 단위)
-        status: 결제 상태
-        operation_context: 작업 컨텍스트 ("manual", "webhook", "api" 등)
-    
+        payment_id: Portone의 결제 ID (pg_payment_id 컬럼에 저장)
+        user_id: 사용자 ID
+        amount: 결제 금액
+        status: 결제 상태 ('paid', 'failed' 등)
+        operation_context: 이 함수가 호출된 맥락 (e.g., 'webhook', 'manual_retry')
+
     Returns:
-        Dict: 처리 결과 상세 정보
+        처리 결과와 데이터를 담은 딕셔너리
     """
     try:
-        result = {
-            'success': False,
-            'payment_id': payment_id,
-            'user_id': user_id,
-            'amount': amount,
-            'status': status,
-            'context': operation_context,
-            'action': 'unknown',
-            'message': ''
-        }
-        
-        # 기존 결제 확인
-        existing_payment = get_payment_by_id(payment_id)
-        
+        # 1. pg_payment_id로 기존 기록 조회
+        existing_payment_response = admin_supabase.table('payments').select('*').eq('pg_payment_id', payment_id).limit(1).execute()
+        existing_payment = existing_payment_response.data[0] if existing_payment_response.data else None
+
         if existing_payment:
-            result['action'] = 'duplicate_prevented'
-            result['success'] = True
-            result['message'] = f"결제 {payment_id}는 이미 처리됨 (기존 상태: {existing_payment['status']})"
-            
-            # 상태가 다른 경우 경고
-            if existing_payment['status'] != status.lower():
-                result['message'] += f" - 상태 불일치 감지: 기존({existing_payment['status']}) vs 요청({status.lower()})"
-            
-            return result
-        
-        # 새 결제 처리
-        save_success = save_payment_record(payment_id, user_id, amount, status)
-        
-        if save_success:
-            result['action'] = 'created'
-            result['success'] = True
-            result['message'] = f"새 결제 기록 생성 완료 - Context: {operation_context}"
+            # 2. 이미 존재할 경우
+            if existing_payment['status'] == status:
+                # 상태도 동일하면 아무것도 안 함 (중복)
+                logging.warning(f"중복된 결제 기록 요청 건너뜀 (ID: {payment_id}, Status: {status})")
+                return {"operation": "skipped_duplicate", "data": existing_payment}
+            else:
+                # 상태가 다르면 업데이트
+                update_data = {
+                    'status': status
+                }
+                # updated_at은 트리거가 자동으로 처리
+                updated_response = admin_supabase.table('payments').update(update_data).eq('pg_payment_id', payment_id).execute()
+                logging.info(f"결제 상태 업데이트 완료 (ID: {payment_id}, Status: {status})")
+                return {"operation": "updated", "data": updated_response.data[0]}
         else:
-            result['action'] = 'failed'
-            result['message'] = f"결제 기록 생성 실패 - Context: {operation_context}"
-        
-        return result
-        
+            # 3. 존재하지 않으면 새로 생성
+            payment_data = {
+                'pg_payment_id': payment_id,
+                'user_id': user_id,
+                'amount': amount,
+                'status': status,
+            }
+            inserted_response = admin_supabase.table('payments').insert(payment_data).execute()
+            logging.info(f"결제 기록 생성 완료 (ID: {payment_id})")
+            return {"operation": "created", "data": inserted_response.data[0]}
+
     except Exception as e:
-        return {
-            'success': False,
-            'payment_id': payment_id,
-            'user_id': user_id,
-            'amount': amount,
-            'status': status,
-            'context': operation_context,
-            'action': 'error',
-            'message': f"결제 처리 중 예외: {str(e)}"
-        }
+        logging.error(f"결제 기록 저장 중 오류: {str(e)}")
+        return {"operation": "error", "error": str(e)}
 
 def get_user_payment_summary(user_id: str) -> Dict:
     """
-    사용자 결제 요약 정보 (관리자 권한 - RLS 우회)
+    사용자의 결제 요약 정보(총 결제 횟수, 총 결제 금액)를 조회합니다.
     """
     try:
         # 결제 이력 - 관리자 권한으로 조회
@@ -943,22 +960,69 @@ def handle_payment_success(payment_id: str, user_id: str, amount: int) -> bool:
         logging.info("결제 성공 처리 시작 | payment_id=%s user_id=%s amount=%s", payment_id, user_id, amount)
         
         # 1. 안전한 결제 기록 저장 (중복 방지)
-        payment_result = save_payment_record_safely(payment_id, user_id, amount, "PAID", "webhook_success")
-        logging.info("결제 기록 처리: %s - %s", payment_result['action'], payment_result['message'])
+        payment_result = save_payment_record_safely(payment_id, user_id, amount, "paid", "webhook_success")
+        logging.info("결제 기록 처리: %s", payment_result['operation'])
         
-        if not payment_result['success']:
+        # 에러 체크
+        if payment_result['operation'] == 'error':
+            logging.error("결제 기록 저장 실패: %s", payment_result.get('error', 'Unknown error'))
             return False
         
         # 2. 구독 정보 업데이트 (새 결제 기록인 경우에만)
-        if payment_result['action'] == 'created':
+        if payment_result['operation'] == 'created':
             subscription = get_user_subscription(user_id)
             if subscription:
+                # 플랜 정보 가져오기 (billing cycle 확인용)
+                plan_id = subscription.get('plan_id')
+                billing_days = 30  # 기본값
+                
+                if plan_id:
+                    plan = get_plan_by_id(plan_id)
+                    if plan:
+                        billing_cycle = plan.get('billing_cycle', 'MONTHLY')
+                        billing_days = 365 if billing_cycle == 'YEARLY' else 30
+                
                 # 다음 결제일 갱신 (트라이얼 종료 후 첫 결제 또는 정기결제)
+                next_billing_date = (datetime.now() + timedelta(days=billing_days)).date()
                 update_success = update_subscription(
                     user_id=user_id,
-                    next_billing_date=(datetime.now() + timedelta(days=30)).date().isoformat()
+                    next_billing_date=next_billing_date.isoformat()
                 )
-                logging.info("구독의 다음 결제일 갱신 결과: %s", '성공' if update_success else '실패')
+                logging.info("구독의 다음 결제일 갱신 결과: %s (주기: %s일)", '성공' if update_success else '실패', billing_days)
+                
+                # 3. Entitlement 연장 - 이것이 핵심!
+                # 플랜 정보 가져오기 (billing cycle 확인용)
+                plan_id = subscription.get('plan_id')
+                if plan_id:
+                    plan = get_plan_by_id(plan_id)
+                    if plan:
+                        # 플랜의 billing_cycle에 따라 연장 기간 결정
+                        billing_cycle = plan.get('billing_cycle', 'MONTHLY')
+                        if billing_cycle == 'YEARLY':
+                            extension_days = 365
+                        else:  # MONTHLY or default
+                            extension_days = 30
+                        
+                        # 사용자의 활성 entitlement 찾기
+                        active_entitlement = get_user_active_entitlement(user_id)
+                        if active_entitlement:
+                            # 기존 entitlement 연장
+                            new_expires_at = datetime.now(timezone.utc) + timedelta(days=extension_days)
+                            admin_supabase.table('user_entitlements').update({
+                                'expires_at': new_expires_at.isoformat(),
+                                'updated_at': datetime.now(timezone.utc).isoformat()
+                            }).eq('id', active_entitlement['id']).execute()
+                            logging.info(f"Entitlement 연장 완료 - User: {user_id}, 새 만료일: {new_expires_at}, 연장 기간: {extension_days}일")
+                        else:
+                            # 새 entitlement 생성 (만료된 경우)
+                            new_expires_at = datetime.now(timezone.utc) + timedelta(days=extension_days)
+                            create_user_entitlement(
+                                user_id=user_id,
+                                plan_id=plan_id,
+                                expires_at=new_expires_at,
+                                subscription_id=subscription['id']
+                            )
+                            logging.info(f"새 Entitlement 생성 완료 - User: {user_id}, Plan: {plan_id}, 기간: {extension_days}일")
         
         return True
         
@@ -974,14 +1038,14 @@ def handle_payment_failure(payment_id: str, user_id: str, reason: str) -> bool:
         logging.warning("결제 실패 처리 시작 | payment_id=%s user_id=%s reason=%s", payment_id, user_id, reason)
         
         # 1. 안전한 결제 기록 저장 (중복 방지)
-        payment_result = save_payment_record_safely(payment_id, user_id, 0, "FAILED", "webhook_failure")
-        logging.info("결제 기록 처리: %s - %s", payment_result['action'], payment_result['message'])
+        payment_result = save_payment_record_safely(payment_id, user_id, 0, "failed", "webhook_failure")
+        logging.info("결제 기록 처리: %s", payment_result['operation'])
         
         if not payment_result['success']:
             return False
         
         # 2. 구독 상태 변경 및 재시도 스케줄링 (새 실패 기록인 경우에만)
-        if payment_result['action'] == 'created':
+        if payment_result['operation'] == 'created':
             subscription = get_user_subscription(user_id)
             if not subscription:
                 logging.warning(f"결제 실패 처리를 위한 활성 구독을 찾지 못함 - User ID: {user_id}")

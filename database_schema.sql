@@ -100,6 +100,39 @@ CREATE TABLE payments (
 );
 
 -- =============================================================================
+-- 6. 결제 스케줄 히스토리 테이블 (신규 추가)
+-- =============================================================================
+
+CREATE TABLE payment_schedules (
+    id uuid NOT NULL DEFAULT uuid_generate_v4() PRIMARY KEY,
+    subscription_id uuid REFERENCES subscriptions(id),
+    user_id uuid REFERENCES users(id) ON DELETE CASCADE,
+    pg_schedule_id VARCHAR(255) NOT NULL, -- PortOne 스케줄 ID
+    scheduled_at TIMESTAMPTZ NOT NULL, -- 예약된 결제 시간
+    status VARCHAR(20) NOT NULL DEFAULT 'active', -- 'active', 'canceled', 'completed', 'failed'
+    canceled_at TIMESTAMPTZ, -- 취소된 시간
+    completed_at TIMESTAMPTZ, -- 완료된 시간
+    error_message TEXT, -- 실패 시 오류 메시지
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- =============================================================================
+-- 7. 구독 히스토리 테이블 (신규 추가 - 구독 상태 변경 이력)
+-- =============================================================================
+
+CREATE TABLE subscription_history (
+    id uuid NOT NULL DEFAULT uuid_generate_v4() PRIMARY KEY,
+    subscription_id uuid REFERENCES subscriptions(id),
+    user_id uuid REFERENCES users(id) ON DELETE CASCADE,
+    plan_id INT REFERENCES plans(id),
+    previous_status VARCHAR(20),
+    new_status VARCHAR(20) NOT NULL,
+    reason VARCHAR(100), -- 'USER_CANCELLED', 'USER_RESUMED', 'PAYMENT_FAILED', 'TRIAL_ENDED' 등
+    changed_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- =============================================================================
 -- 인덱스 생성
 -- =============================================================================
 

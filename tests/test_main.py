@@ -129,7 +129,11 @@ def _override_jwt_dep():
     """모든 테스트에서 JWT 의존성을 우회한다."""
 
     def _fake_jwt_checker(authorization: str | None = None):  # 같은 시그니처
-        return TEST_USER_ID
+        return app_module.UserInfo(
+            id=TEST_USER_ID,
+            email="test@example.com",
+            full_name="Test User"
+        )
 
     app.dependency_overrides[app_module.get_user_from_jwt] = _fake_jwt_checker
     yield
@@ -152,18 +156,27 @@ def test_billings_endpoint_for_new_trial_user(client):
     """/api/billings – 신규(트라이얼) 사용자의 플로우 검증"""
 
     # 1) Mock 비즈니스 로직 동작 -------------------------------------------
-    with patch.object(app_module.db, "check_user_trial_history", return_value=False), \
+    with patch.object(app_module.db, "get_user_subscription_status", return_value=None), \
+         patch.object(app_module.db, "get_user_active_entitlement", return_value=None), \
+         patch.object(app_module.db, "get_plan_by_id", return_value={
+            "id": 1,
+            "name": "Basic Plan",
+            "price": 10000,
+            "trial_period_days": 7,
+            "is_active": True
+         }), \
          patch.object(app_module, "create_scheduled_payment", return_value={
             "success": True,
             "schedule_id": "sched-123",
             "schedule_time": datetime.now().isoformat() + "Z",
             "subscription_id": "sub-001",
         }) as create_sched_mock, \
-         patch.object(app_module.db, "add_billing_key_to_trial", return_value=True):
+         patch.object(app_module.db, "save_billing_key", return_value="bk-123"), \
+         patch.object(app_module.db, "start_trial", return_value={"subscription_id": "sub-001"}):
 
         response = client.post(
             "/api/billings",
-            json={"billingKey": "dummy-billing-key"},
+            json={"billingKey": "dummy-billing-key", "planId": 1},
             headers=_standard_headers(),
         )
 
@@ -177,25 +190,118 @@ def test_billings_endpoint_for_new_trial_user(client):
 def test_billings_endpoint_for_existing_user(client):
     """/api/billings – 기존(유료) 사용자의 즉시결제+정기예약 플로우"""
 
-    with patch.object(app_module.db, "check_user_trial_history", return_value=True), \
+    # Test case: User has subscription history but no active subscription
+    with patch.object(app_module.db, "get_user_subscription_status", return_value={"id": "sub-old"}), \
+         patch.object(app_module.db, "get_user_active_entitlement", return_value=None), \
+         patch.object(app_module.db, "get_plan_by_id", return_value={
+            "id": 1,
+            "name": "Basic Plan",
+            "price": 10000,
+            "trial_period_days": 7,
+            "is_active": True
+         }), \
          patch.object(app_module.portone_client, "pay_with_billing_key", return_value={"status": "PAID"}) as pay_mock, \
+         patch.object(app_module, "save_payment_record_with_status") as save_payment_mock, \
+         patch.object(app_module.db, "get_user_subscription_status", return_value={"id": "sub-old"}) as get_sub_mock, \
+         patch.object(app_module.db, "reactivate_subscription", return_value={
+            "subscription_id": "sub-999",
+            "billing_key_id": "bk-999"
+         }) as reactivate_mock, \
          patch.object(app_module, "create_scheduled_payment", return_value={
             "success": True,
-            "schedule_id": "sched-999",
+            "schedule_id": "sched-999", 
             "schedule_time": datetime.now().isoformat() + "Z",
         }) as sched_mock, \
-         patch.object(app_module.db, "create_full_subscription", return_value={"subscription_id": "sub-999"}):
+         patch.object(app_module.db, "update_subscription") as update_sub_mock:
+
+        # Need to handle multiple calls to get_user_subscription_status
+        get_sub_mock.side_effect = [{"id": "sub-old"}, {"id": "sub-old"}]
 
         resp = client.post(
             "/api/billings",
-            json={"billingKey": "dummy-key"},
+            json={"billingKey": "dummy-key", "planId": 1},
             headers=_standard_headers(),
         )
         assert resp.status_code == 200, resp.json()
         body = resp.json()
         assert body["success"] is True
         assert body["type"] == "immediate_with_recurring"
-        assert pay_mock.called and sched_mock.called
+        assert pay_mock.called
+        assert sched_mock.called
+        assert save_payment_mock.called
+        assert reactivate_mock.called  # Should reactivate existing subscription
+
+
+def test_billings_endpoint_for_canceled_user_with_entitlement(client):
+    """/api/billings – 취소했지만 권한이 남은 사용자의 재개 플로우"""
+
+    # Test case: User has active entitlement but canceled subscription (scenario C)
+    with patch.object(app_module.db, "get_user_subscription_status", return_value=None), \
+         patch.object(app_module.db, "get_user_active_entitlement", return_value={
+            "id": "ent-123",
+            "end_date": (datetime.now() + timedelta(days=15)).isoformat()
+         }), \
+         patch.object(app_module.db, "get_plan_by_id", return_value={
+            "id": 1,
+            "name": "Basic Plan", 
+            "price": 10000,
+            "is_active": True
+         }), \
+         patch.object(app_module.db, "get_user_subscription", return_value=None), \
+         patch.object(app_module, "resume_subscription_with_new_key", return_value={
+            "success": True,
+            "type": "resumed_with_new_key",
+            "message": "구독이 재개되었습니다.",
+            "next_billing_date": (datetime.now() + timedelta(days=15)).date().isoformat()
+         }) as resume_mock:
+
+        resp = client.post(
+            "/api/billings",
+            json={"billingKey": "dummy-key", "planId": 1},
+            headers=_standard_headers(),
+        )
+        assert resp.status_code == 200, resp.json()
+        body = resp.json()
+        assert body["success"] is True
+        assert body["type"] == "resumed_with_new_key"
+        resume_mock.assert_called_once()
+
+
+def test_billings_endpoint_for_active_user_update_billing_key(client):
+    """/api/billings – 활성 구독자가 빌링키만 변경하는 플로우"""
+
+    # Test case: User has active subscription and just wants to update billing key (scenario D)
+    with patch.object(app_module.db, "get_user_subscription_status", return_value={"id": "sub-active"}), \
+         patch.object(app_module.db, "get_user_active_entitlement", return_value={
+            "id": "ent-123",
+            "end_date": (datetime.now() + timedelta(days=20)).isoformat()
+         }), \
+         patch.object(app_module.db, "get_plan_by_id", return_value={
+            "id": 1,
+            "name": "Basic Plan",
+            "price": 10000, 
+            "is_active": True
+         }), \
+         patch.object(app_module.db, "get_user_subscription", return_value={
+            "id": "sub-active",
+            "status": "active"
+         }), \
+         patch.object(app_module, "handle_active_user_update_billing_key", return_value={
+            "success": True,
+            "type": "update_billing_key_only",
+            "message": "빌링키가 업데이트되었습니다."
+         }) as update_key_mock:
+
+        resp = client.post(
+            "/api/billings",
+            json={"billingKey": "new-billing-key", "planId": 1},
+            headers=_standard_headers(),
+        )
+        assert resp.status_code == 200, resp.json()
+        body = resp.json()
+        assert body["success"] is True
+        assert body["type"] == "update_billing_key_only"
+        update_key_mock.assert_called_once()
 
 
 def test_payment_schedule_cancel_endpoint(client):
@@ -224,7 +330,13 @@ from portone_server_sdk.errors import InvalidRequestError  # type: ignore
 def test_handle_portone_errors_decorator():
     """create_payment_schedule 가 InvalidRequestError 를 raise 하면 dict 변환되는지"""
 
-    with patch.object(app_module.portone_client.payment_schedule, "create_payment_schedule", side_effect=InvalidRequestError("bad")):
-        result = app_module.create_payment_schedule("bk", "pid", datetime.now().isoformat())
+    # Create a mock error with message attribute
+    mock_error = types.SimpleNamespace(message="bad request")
+    error_instance = InvalidRequestError(_error=mock_error)
+    
+    plan = {"name": "Test Plan", "price": 10000}
+    
+    with patch.object(app_module.portone_client.payment_schedule, "create_payment_schedule", side_effect=error_instance):
+        result = app_module.create_payment_schedule("bk", "pid", datetime.now().isoformat(), plan, "user-123")
         assert result["success"] is False
         assert result["error_type"] == "INVALID_REQUEST" 

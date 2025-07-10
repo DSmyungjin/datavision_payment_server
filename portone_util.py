@@ -2,8 +2,11 @@ import os
 import dotenv
 import requests
 import portone_server_sdk as portone
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 dotenv.load_dotenv()
+
+# 서울 시간(KST, UTC+9) 정의
+KST = timezone(timedelta(hours=9))
 
 client = portone.PaymentClient(secret=os.environ["PORTONE_V2_API_KEY_SECRET"])
 
@@ -14,8 +17,8 @@ def get_all_schedules():
 
 # billing key 로 결제 예약 조회
 def get_schedules_by_billing_key(billing_key: str):
-    # 오늘부터 한 달 후까지
-    today = datetime.now() - timedelta(days=1)
+    # 오늘부터 한 달 후까지 (서울 시간 기준)
+    today = datetime.now(KST) - timedelta(days=1)
     one_month_later = today + timedelta(days=30)
     
     url = "https://api.portone.io/payment-schedules"
@@ -27,8 +30,8 @@ def get_schedules_by_billing_key(billing_key: str):
         "filter": {
             "billingKey": billing_key,
             "isForTest": True,
-            "from": today.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "until": one_month_later.strftime("%Y-%m-%dT%H:%M:%SZ")
+            "from": today.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "until": one_month_later.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         }
     }
     
@@ -45,7 +48,7 @@ def delete_schedule_by_id(schedule_id: str):
     return response
 
 def get_schedules():
-    today = datetime.now()
+    today = datetime.now(KST)
     one_month_later = today + timedelta(days=30)
     url = "https://api.portone.io/payment-schedules"
     headers = {
@@ -55,8 +58,8 @@ def get_schedules():
     payload = {
         "filter": {
             "isForTest": True,
-            "from": today.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "until": one_month_later.strftime("%Y-%m-%dT%H:%M:%SZ")
+            "from": today.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "until": one_month_later.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         }
     }
     print("token", os.environ["PORTONE_V2_API_KEY_SECRET"])
@@ -76,12 +79,13 @@ def create_minutes_payment_schedule(billing_key: str, minutes: int = 3):
         결제 예약 생성 결과
     """
     try:
-        # 1분 후 시간 계산
-        one_minute_later = datetime.now() + timedelta(minutes=minutes)
-        time_to_pay = one_minute_later.strftime("%Y-%m-%dT%H:%M:%SZ")
+        # N분 후 시간 계산 (서울 시간 기준)
+        n_minutes_later = datetime.now(KST) + timedelta(minutes=minutes)
+        # PortOne API를 위해 UTC로 변환
+        time_to_pay = n_minutes_later.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         
         # 테스트용 결제 ID 생성
-        payment_id = f"webhook_test_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        payment_id = f"webhook_test_{datetime.now(KST).strftime('%Y%m%d_%H%M%S')}"
         
         print(f"예약결제 생성 중...")
         print(f"빌링키: {billing_key}")
@@ -105,7 +109,7 @@ def create_minutes_payment_schedule(billing_key: str, minutes: int = 3):
         print(f"✅ 예약결제 생성 완료!")
         print(f"Schedule ID: {response.schedule.id if hasattr(response, 'schedule') else 'N/A'}")
         print(f"Payment ID: {payment_id}")
-        print(f"약 1분 후 ({time_to_pay})에 자동 결제됩니다.")
+        print(f"약 {minutes}분 후 ({time_to_pay}, UTC)에 자동 결제됩니다.")
         print(f"웹훅이 정상 작동하는지 서버 로그를 확인하세요!")
         
         return {
@@ -113,7 +117,7 @@ def create_minutes_payment_schedule(billing_key: str, minutes: int = 3):
             "payment_id": payment_id,
             "schedule_id": getattr(response.schedule, 'id', None) if hasattr(response, 'schedule') else None,
             "time_to_pay": time_to_pay,
-            "message": "1분 후 예약결제가 생성되었습니다."
+            "message": f"{minutes}분 후 예약결제가 생성되었습니다."
         }
         
     except Exception as e:
@@ -137,18 +141,19 @@ if __name__ == "__main__":
     # result = delete_schedule_by_id("schedule-id-8d7abc5e-b7f0-4491-8c75-23a29af1ad5c")
     # print(result)
 
+    test_billing_key = "billing-key-0197b04f-9937-2ca5-90b1-36c8ca9cc839"
     # 빌리키 삭제
     # delete billing key
-    # result = client.billing_key.delete_billing_key(billing_key="billing-key-0197afaf-b20a-746b-64d3-56b33f28ab16")
-    # print(result)
+    result = client.billing_key.delete_billing_key(billing_key=test_billing_key)
+    print(result)
     
     # 빌리키 조회
-    test_billing_key = "billing-key-0197b04f-9937-2ca5-90b1-36c8ca9cc839"
-    schedules = get_schedules_by_billing_key(test_billing_key)
-    print(schedules)
+    # test_billing_key = "billing-key-0197b04f-9937-2ca5-90b1-36c8ca9cc839"
+    # schedules = get_schedules_by_billing_key(test_billing_key)
+    # print(schedules)
 
     # 1분 후 예약결제 테스트
-    # test_billing_key = "billing-key-0197b04f-9937-2ca5-90b1-36c8ca9cc839"
-    # schedule_result = create_minutes_payment_schedule(test_billing_key, 3)
+    
+    # schedule_result = create_minutes_payment_schedule(test_billing_key, 1)
     # print("3분 후 예약결제 결과:", schedule_result)
 # 

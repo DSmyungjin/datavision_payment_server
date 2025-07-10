@@ -126,21 +126,31 @@ def generate_payment_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:16]}"
 
 def get_payment_info_safely(payment_id: str) -> Optional[Dict[str, Any]]:
-    """안전한 결제 정보 조회 공통 함수"""
+    """안전한 결제 정보 조회 공통 함수. Portone API 조회를 우선으로 합니다."""
     try:
+        # 1. Portone API를 통해 최신 결제 정보 조회
         payment_info = portone_client.get_payment(payment_id=payment_id)
-        # DB에서 결제 정보를 조회하여 금액을 보완할 수 있습니다.
+        
+        # 2. Portone 응답에서 필수 정보 추출
+        user_id = getattr(getattr(payment_info, 'customer', None), 'id', None)
+        billing_key = getattr(payment_info, 'billing_key', None)
+        amount_from_portone = getattr(getattr(payment_info, 'amount', None), 'total', None)
+        
+        # 3. DB에서 보조 정보 조회 (금액이 없는 경우 등)
         db_payment_info = db.get_payment_by_id(payment_id)
-        amount = payment_info.amount.total if hasattr(payment_info, 'amount') and payment_info.amount else (db_payment_info.get('amount') if db_payment_info else None)
+        amount_from_db = db_payment_info.get('amount') if db_payment_info else None
+        
+        # 4. 금액 결정 (Portone 응답을 우선)
+        final_amount = amount_from_portone if amount_from_portone is not None else amount_from_db
 
         return {
             'payment_info': payment_info,
-            'user_id': payment_info.customer.id if hasattr(payment_info, 'customer') and payment_info.customer else None,
-            'billing_key': payment_info.billing_key if hasattr(payment_info, 'billing_key') else None,
-            'amount': amount
+            'user_id': user_id,
+            'billing_key': billing_key,
+            'amount': final_amount
         }
     except Exception as e:
-        logger.error(f"결제 정보 조회 중 오류: {str(e)}")
+        logger.error(f"결제 정보 조회 중 오류 (ID: {payment_id}): {str(e)}")
         return None
 
 def handle_portone_errors(func):
@@ -250,7 +260,7 @@ def create_scheduled_payment(
     
     logger.info(f"{payment_type} 결제 예약 - User ID: {user_id}, 예약 시간: {payment_time}, Plan: {plan['name']}")
     
-    result = create_payment_schedule(billing_key, payment_id, payment_time, plan)
+    result = create_payment_schedule(billing_key, payment_id, payment_time, plan, user_id)
     
     if result["success"]:
         # 스케줄 시간을 datetime 객체로 변환
@@ -526,7 +536,7 @@ def resume_subscription_with_new_key(user_id: str, billing_key: str, plan: dict,
     time_to_pay = expires_at.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z')
     payment_id = generate_payment_id("recurring")
     
-    schedule_result = create_payment_schedule(billing_key, payment_id, time_to_pay, plan)
+    schedule_result = create_payment_schedule(billing_key, payment_id, time_to_pay, plan, user_id)
 
     if not schedule_result.get("success"):
         # 여기서 실패하면 롤백을 고려해야 하지만, 일단 에러를 발생시켜 문제를 알림
@@ -725,137 +735,201 @@ class WebhookHandler:
     @staticmethod
     def process_payment_webhook(payment_id: str, status: str, failure_reason: str = None):
         """결제 웹훅 처리 공통 함수"""
-        db.update_payment_status(payment_id, status, failure_reason)
         
-        # 결제 정보 조회 및 사용자별 처리
+        # 1. 결제 정보 조회
         payment_data = get_payment_info_safely(payment_id)
-        if payment_data and payment_data['user_id']:
-            user_id = payment_data['user_id']
-            amount = payment_data['amount']
+        if not payment_data:
+            logger.error(f"웹훅 처리 실패: 결제 정보(ID: {payment_id})를 찾을 수 없습니다.")
+            return
+
+        user_id = payment_data.get('user_id')
+        amount = payment_data.get('amount')
+
+        if not user_id or amount is None:
+            logger.error(f"웹훅 처리 실패: 결제 정보에 user_id 또는 amount가 없습니다. (ID: {payment_id})")
+            return
             
-            if status == "PAID":
-                db.handle_successful_payment_webhook(payment_id, user_id, amount)
-            elif status == "FAILED":
-                db.handle_failed_payment_webhook(payment_id, user_id, failure_reason)
+        # 2. 결제 기록 저장/업데이트 (과거 update_payment_status 대체)
+        # save_payment_record_safely가 멱등성을 보장하여 중복 처리를 방지함
+        db.save_payment_record_safely(
+            payment_id=payment_id,
+            user_id=user_id,
+            amount=amount,
+            status=status.lower(),  # DB는 소문자 status를 사용할 수 있으므로 소문자로 통일
+            operation_context="webhook"
+        )
+        
+        # 3. 상태에 따른 후속 처리
+        if status == "Paid":
+            db.handle_successful_payment_webhook(payment_id, user_id, amount)
+        elif status == "Failed":
+            db.handle_failed_payment_webhook(payment_id, user_id, failure_reason)
 
 # 웹훅용 엔드포인트 (고도화된 버전)
 @app.post("/api/payment/webhook")
-def receive_webhook(request: Request, body=Depends(get_raw_body)):
+async def receive_webhook(request: Request, body=Depends(get_raw_body)):
     try:
-        webhook = portone.webhook.verify(
-            os.environ["PORTONE_V2_API_KEY_SECRET"],
-            body.decode("utf-8"),
-            request.headers,
-        )
+        webhook_secret = os.environ.get("PORTONE_WEBHOOK_SECRET")
+        if not webhook_secret:
+            logger.error("웹훅 시크릿 키가 설정되지 않았습니다.")
+            return {"error": "Internal Server Error"}, 500
+
+        # 1. 웹훅 메시지 검증
+        try:
+            webhook = portone.webhook.verify(
+                webhook_secret,
+                body.decode("utf-8"),
+                request.headers,
+            )
         
-        # 웹훅 데이터 파싱
-        webhook_data = json.loads(body.decode("utf-8"))
-        event_type = webhook_data.get("type")
-        timestamp = webhook_data.get("timestamp")
-        data = webhook_data.get("data", {})
+        except portone.webhook.WebhookVerificationError:
+            logger.error("웹훅 검증 실패")
+            return {"error": "Webhook verification failed"}, 400
+        print(f"webhook{webhook}")
+        # webhook이 dict인지 객체인지 확인
+        logger.info(f"웹훅 검증 성공 - Type: {type(webhook)}, Content: {webhook}")
         
-        logger.info(f"웹훅 수신 - Type: {event_type}, Timestamp: {timestamp}")
+        # 2. webhook이 dict인 경우와 객체인 경우를 모두 처리
+        webhook_data = webhook if isinstance(webhook, dict) else getattr(webhook, 'data', {})
         
-        # 이벤트 타입별 처리
-        if event_type == "Transaction.Paid":
-            handle_transaction_paid(data)
-        elif event_type == "Transaction.Failed":
-            handle_transaction_failed(data)
-        elif event_type == "Transaction.Cancelled":
-            handle_transaction_cancelled(data)
-        elif event_type == "Transaction.PartialCancelled":
-            handle_transaction_partial_cancelled(data)
-        elif event_type == "Transaction.Ready":
-            handle_transaction_ready(data)
-        elif event_type == "Transaction.VirtualAccountIssued":
-            handle_virtual_account_issued(data)
-        elif event_type == "Transaction.PayPending":
-            handle_pay_pending(data)
-        elif event_type == "Transaction.CancelPending":
-            handle_cancel_pending(data)
-        elif event_type == "Transaction.DisputeCreated":
-            handle_dispute_created(data)
-        elif event_type == "Transaction.DisputeResolved":
-            handle_dispute_resolved(data)
-        elif event_type == "BillingKey.Issued":
-            handle_billing_key_issued(data)
-        elif event_type == "BillingKey.Failed":
-            handle_billing_key_failed(data)
-        elif event_type == "BillingKey.Deleted":
-            handle_billing_key_deleted(data)
-        elif event_type == "BillingKey.Updated":
-            handle_billing_key_updated(data)
-        elif event_type == "BillingKey.Ready":
-            handle_billing_key_ready(data)
+        # 3. 결제 관련 정보일 경우만 처리 (payment_id 또는 paymentId 모두 지원)
+        if "payment_id" in webhook_data:
+            payment_id = webhook_data["payment_id"]
+        elif "paymentId" in webhook_data:
+            payment_id = webhook_data["paymentId"]
         else:
-            # 알지 못하는 타입은 무시 (포트원 가이드라인에 따라)
-            logger.warning(f"알 수 없는 웹훅 타입 무시: {event_type}")
+            logger.info("결제 관련이 아닌 웹훅 이벤트 수신")
+            return {"status": "ok"}, 200
         
-        return "OK", 200
+        logger.info(f"웹훅 수신 - Payment ID: {payment_id}")
         
-    except portone.webhook.WebhookVerificationError:
-        logger.error("웹훅 검증 실패")
-        return "Bad Request", 400
+        # 4. PortOne 결제내역 단건조회 API 호출
+        try:
+            payment_response = portone_client.get_payment(payment_id=payment_id)
+            print(f"payment_response{payment_response}")
+            if payment_response is None:
+                logger.warning(f"웹훅 정보와 일치하는 결제건이 실제로는 존재하지 않음: {payment_id}")
+                return {"status": "ok"}, 200
+            
+            # 5. 결제 정보에서 필요한 데이터 추출
+            # payment_response의 타입 이름에서 상태를 추출 (예: PaidPayment -> PAID)
+            response_type = type(payment_response).__name__
+            if response_type.endswith('Payment'):
+                status = response_type.replace('Payment', '').upper()
+            else:
+                status = getattr(payment_response, 'status', 'UNKNOWN')
+            
+            amount = getattr(getattr(payment_response, 'amount', None), 'total', None)
+            customer = getattr(payment_response, 'customer', None)
+            portone_customer_id = getattr(customer, 'id', None) if customer else None
+            billing_key = getattr(payment_response, 'billing_key', None)
+            
+            # billing_key로 실제 user_id 찾기
+            user_id = None
+            if billing_key:
+                billing_key_info = db.get_billing_key_by_key(billing_key)
+                if billing_key_info:
+                    user_id = billing_key_info.get('user_id')
+                else:
+                    logger.warning(f"빌링키 {billing_key}에 해당하는 사용자를 찾을 수 없습니다.")
+            
+            # payment_id가 우리가 생성한 것인 경우 (trial_first_, recurring_ 등) pg_schedule_id로 user_id 찾기
+            if not user_id and (payment_id.startswith("trial_first_") or payment_id.startswith("recurring_")):
+                schedule_info = db.get_payment_schedule_by_id(payment_id)
+                if schedule_info:
+                    user_id = schedule_info.get('user_id')
+            
+            logger.info(f"결제 정보 조회 성공 - Payment ID: {payment_id}, Status: {status}, User ID: {user_id}")
+            
+            # 6. 상태에 따른 처리
+            if status == "PAID" or response_type == "PaidPayment":
+                # 결제 성공 처리
+                if user_id and amount is not None:
+                    # DB에 결제 기록 저장
+                    db.save_payment_record_safely(
+                        payment_id=payment_id,
+                        user_id=user_id,
+                        amount=amount,
+                        status="paid",
+                        operation_context="webhook"
+                    )
+                    
+                    # 구독 관련 후속 처리
+                    db.handle_successful_payment_webhook(payment_id, user_id, amount)
+                    
+                    # 스케줄 히스토리 업데이트
+                    if payment_id.startswith("trial_first_") or payment_id.startswith("recurring_"):
+                        db.update_payment_schedule_status(
+                            payment_id,
+                            "completed",
+                            "PAYMENT_COMPLETED"
+                        )
+                        
+                        # 다음 정기 결제 예약
+                        if billing_key:
+                            setup_next_recurring_payment(payment_id, user_id, billing_key)
+                else:
+                    logger.error(f"결제 성공했지만 필수 정보 누락 - Payment ID: {payment_id}, User ID: {user_id}, Amount: {amount}")
+            
+            elif status == "FAILED":
+                # 결제 실패 처리
+                if user_id:
+                    failure_reason = getattr(payment_response, 'failureReason', 'Unknown')
+                    db.save_payment_record_safely(
+                        payment_id=payment_id,
+                        user_id=user_id,
+                        amount=amount or 0,
+                        status="failed",
+                        operation_context="webhook"
+                    )
+                    db.handle_failed_payment_webhook(payment_id, user_id, failure_reason)
+            
+            elif status in ["VIRTUAL_ACCOUNT_ISSUED", "READY", "PAY_PENDING"]:
+                # 대기 상태 처리
+                logger.info(f"결제 대기 상태 - Payment ID: {payment_id}, Status: {status}")
+            
+            else:
+                logger.warning(f"처리되지 않은 결제 상태 - Payment ID: {payment_id}, Status: {status}")
+                
+        except Exception as e:
+            logger.error(f"결제 정보 조회 중 오류 - Payment ID: {payment_id}, Error: {str(e)}")
+            # 에러가 발생해도 웹훅은 성공으로 처리 (재시도 방지)
+            return {"status": "ok"}, 200
+        
+        return {"status": "ok"}, 200
+        
     except Exception as e:
-        logger.error(f"웹훅 처리 중 오류: {str(e)}")
-        return "Internal Server Error", 500
+        logger.error(f"웹훅 처리 중 예상치 못한 오류: {str(e)}")
+        return {"error": "Internal Server Error"}, 500
 
-# 각 이벤트 타입별 핸들러 함수들 (간소화됨)
-def handle_transaction_paid(data):
-    """결제 승인 처리 (예약 결제 성공 시 다음 예약 자동 설정 포함)"""
-    payment_id = data.get("paymentId")
-    transaction_id = data.get("transactionId")
-    
-    logger.info(f"결제 승인 - Payment ID: {payment_id}, Transaction ID: {transaction_id}")
-    
-    # 공통 웹훅 처리 함수 사용
-    WebhookHandler.process_payment_webhook(payment_id, "PAID")
-    
-    # 스케줄 히스토리에 완료 상태 기록
-    if payment_id.startswith("trial_first_") or payment_id.startswith("recurring_"):
-        db.update_payment_schedule_status(
-            payment_id,
-            "completed",
-            "PAYMENT_COMPLETED"
-        )
-    
-    # 예약 결제인 경우 다음 결제 자동 예약
-    if payment_id.startswith("trial_first_") or payment_id.startswith("recurring_"):
-        setup_recurring_payment(payment_id, data)
+# 기존 핸들러 함수들은 새로운 웹훅 처리 방식으로 대체됨
+# 아래 함수들은 하위 호환성을 위해 남겨둠 (추후 제거 예정)
 
-def setup_recurring_payment(payment_id: str, webhook_data: dict):
+def setup_next_recurring_payment(payment_id: str, user_id: str, billing_key: str):
     """정기 결제 다음 회차 자동 예약"""
     try:
-        payment_data = get_payment_info_safely(payment_id)
+        # 중요: 다음 결제를 예약하기 전, 사용자가 그 사이에 구독을 취소하지 않았는지 확인합니다.
+        subscription = db.get_user_subscription(user_id, include_details=True)
+        if not subscription or subscription.get("status") != "active":
+            logger.warning(f"정기 결제 자동 예약 건너뜀: 사용자(ID: {user_id})의 구독이 활성 상태가 아님 (상태: {subscription.get('status') if subscription else '없음'}).")
+            return
+
+        plan = subscription.get('plans')
+        if not plan:
+            logger.error(f"정기 결제 자동 예약 실패: 구독에 연결된 요금제 정보를 찾을 수 없습니다. Subscription ID: {subscription['id']}")
+            return
+
+        # 다음 정기 결제 주기 결정 (베스트 프랙티스: 일정한 주기 유지)
+        next_payment_date = calculate_next_monthly_payment_date()
+        days_until_next = (next_payment_date - datetime.now(KST)).days
         
-        if payment_data and payment_data['billing_key'] and payment_data['user_id']:
-            billing_key = payment_data['billing_key']
-            customer_id = payment_data['user_id']
-            
-            # 중요: 다음 결제를 예약하기 전, 사용자가 그 사이에 구독을 취소하지 않았는지 확인합니다.
-            subscription = db.get_user_subscription(customer_id, include_details=True)
-            if not subscription or subscription.get("status") != "active":
-                logger.warning(f"정기 결제 자동 예약 건너뜀: 사용자(ID: {customer_id})의 구독이 활성 상태가 아님 (상태: {subscription.get('status') if subscription else '없음'}).")
-                return
-
-            plan = subscription.get('plans')
-            if not plan:
-                logger.error(f"정기 결제 자동 예약 실패: 구독에 연결된 요금제 정보를 찾을 수 없습니다. Subscription ID: {subscription['id']}")
-                return
-
-            # 다음 정기 결제 주기 결정 (베스트 프랙티스: 일정한 주기 유지)
-            next_payment_date = calculate_next_monthly_payment_date()
-            days_until_next = (next_payment_date - datetime.now(KST)).days
-            
-            # 공통 함수 사용하여 다음 정기 결제 예약
-            result = create_scheduled_payment(billing_key, customer_id, days_until_next, "recurring", plan)
-            
-            if result["success"]:
-                logger.info(f"정기 결제 다음 회차 예약 완료 - Schedule ID: {result['schedule_id']}")
-            else:
-                logger.error(f"정기 결제 다음 회차 예약 실패: {result['message']}")
+        # 공통 함수 사용하여 다음 정기 결제 예약
+        result = create_scheduled_payment(billing_key, user_id, days_until_next, "recurring", plan)
+        
+        if result["success"]:
+            logger.info(f"정기 결제 다음 회차 예약 완료 - Schedule ID: {result['schedule_id']}")
         else:
-            logger.warning(f"정기 결제 자동 예약 실패 - 필요한 정보 누락")
+            logger.error(f"정기 결제 다음 회차 예약 실패: {result['message']}")
     
     except Exception as e:
         logger.error(f"정기 결제 자동 예약 중 오류: {str(e)}")
@@ -998,18 +1072,26 @@ async def get_billing_key_with_payment_id_async(payment_id):
 
 # 예약하기
 @handle_portone_errors
-def create_payment_schedule(billing_key, payment_id, time_to_pay, plan: dict):
+def create_payment_schedule(billing_key, payment_id, time_to_pay, plan: dict, user_id: str = None):
     """결제 예약 생성 함수 (데코레이터로 예외 처리 통합)"""
+    payment_input = portone.common.BillingKeyPaymentInput(
+        billing_key=billing_key,
+        order_name=plan['name'],
+        amount=portone.common.PaymentAmountInput(
+            total=plan['price']
+        ),
+        currency=SUBSCRIPTION_CURRENCY,
+    )
+    
+    # customer 정보 추가 (중요!)
+    if user_id:
+        payment_input.customer = portone.common.CustomerInput(
+            id=user_id
+        )
+    
     response = portone_client.payment_schedule.create_payment_schedule(
         payment_id=payment_id,
-        payment=portone.common.BillingKeyPaymentInput(
-            billing_key=billing_key,
-            order_name=plan['name'],
-            amount=portone.common.PaymentAmountInput(
-                total=plan['price']
-            ),
-            currency=SUBSCRIPTION_CURRENCY,
-        ),
+        payment=payment_input,
         time_to_pay=time_to_pay
     )
     
@@ -1328,7 +1410,8 @@ def resume_subscription(user: Annotated[UserInfo, Depends(get_user_from_jwt)]):
         billing_key=billing_key_info["billing_key"],
         payment_id=payment_id,
         time_to_pay=time_to_pay,
-        plan=plan
+        plan=plan,
+        user_id=user_id
     )
 
     if not schedule_result.get("success"):
