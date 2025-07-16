@@ -2,6 +2,123 @@
 
 FastAPI 기반의 구독 결제 서비스로, PortOne과 Supabase를 사용하여 엔터프라이즈급 결제 시스템을 구현합니다.
 
+## Architecture Overview
+
+```mermaid
+graph TB
+    subgraph "Client Layer"
+        WEB[Web Frontend<br/>React/Next.js]
+        MOBILE[Mobile App]
+    end
+
+    subgraph "AWS App Runner"
+        subgraph "FastAPI Application"
+            MAIN[main.py<br/>FastAPI App]
+            
+            subgraph "API Endpoints"
+                HEALTH[/health]
+                PLANS[/api/plans]
+                BILLING[/api/billings]
+                SUB_STATUS[/api/subscription/status]
+                SUB_CANCEL[/api/subscription/cancel]
+                SUB_RESUME[/api/subscription/resume]
+                BK_DELETE[/api/billing-keys/{id}]
+                WEBHOOK[/api/payment/webhook]
+                PS_CANCEL[/api/payment-schedule/cancel]
+            end
+
+            subgraph "Service Layer"
+                SS[SubscriptionService]
+                PS[PaymentService]
+                BKS[BillingKeyService]
+                WS[WebhookService]
+            end
+
+            subgraph "Configuration"
+                CONFIG[config.py<br/>Environment Variables]
+            end
+
+            JWT[JWT Authentication<br/>Supabase JWT]
+        end
+
+        DB_MODULE[database.py<br/>Database Module]
+    end
+
+    subgraph "External Services"
+        subgraph "Supabase"
+            SUPABASE_AUTH[Supabase Auth<br/>JWT Verification]
+            SUPABASE_DB[(Supabase DB<br/>PostgreSQL)]
+        end
+
+        subgraph "PortOne"
+            PORTONE_API[PortOne API<br/>Payment Gateway]
+            PORTONE_WH[PortOne<br/>Webhook Events]
+        end
+    end
+
+    subgraph "AWS Infrastructure"
+        ECR[Amazon ECR<br/>Container Registry]
+        CW[CloudWatch<br/>Logs & Monitoring]
+    end
+
+    %% Client connections
+    WEB --> MAIN
+    MOBILE --> MAIN
+
+    %% Authentication flow
+    MAIN --> JWT
+    JWT --> SUPABASE_AUTH
+
+    %% API to Service mapping
+    PLANS --> DB_MODULE
+    BILLING --> SS
+    SUB_STATUS --> SS
+    SUB_CANCEL --> SS
+    SUB_RESUME --> SS
+    BK_DELETE --> BKS
+    WEBHOOK --> WS
+    PS_CANCEL --> PS
+
+    %% Service dependencies
+    SS --> PS
+    SS --> BKS
+    SS --> DB_MODULE
+    PS --> DB_MODULE
+    BKS --> DB_MODULE
+    WS --> PS
+    WS --> DB_MODULE
+
+    %% External service connections
+    PS --> PORTONE_API
+    BKS --> PORTONE_API
+    PORTONE_WH --> WEBHOOK
+    DB_MODULE --> SUPABASE_DB
+
+    %% Configuration
+    CONFIG --> MAIN
+    CONFIG --> SS
+    CONFIG --> PS
+    CONFIG --> BKS
+    CONFIG --> WS
+
+    %% AWS connections
+    ECR --> |Docker Image| MAIN
+    MAIN --> |Logs| CW
+
+    %% Styling
+    classDef api fill:#e1f5fe,stroke:#01579b,stroke-width:2px
+    classDef service fill:#fff3e0,stroke:#e65100,stroke-width:2px
+    classDef external fill:#f3e5f5,stroke:#4a148c,stroke-width:2px
+    classDef aws fill:#fff8e1,stroke:#f57f17,stroke-width:2px
+    classDef config fill:#e8f5e9,stroke:#1b5e20,stroke-width:2px
+
+    class HEALTH,PLANS,BILLING,SUB_STATUS,SUB_CANCEL,SUB_RESUME,BK_DELETE,WEBHOOK,PS_CANCEL api
+    class SS,PS,BKS,WS service
+    class SUPABASE_AUTH,SUPABASE_DB,PORTONE_API,PORTONE_WH external
+    class ECR,CW aws
+    class CONFIG config
+```
+
 ## 🚀 주요 기능
 
 ### 구독 관리

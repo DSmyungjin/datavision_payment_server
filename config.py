@@ -8,7 +8,12 @@ KST = timezone(timedelta(hours=9))
 
 # APP_ENV에 따라 다른 .env 파일 로드
 app_env = os.getenv("APP_ENV", "development")
-dotenv_path = ".env.production" if app_env == "production" else ".env"
+if app_env == "production":
+    dotenv_path = ".env.production"
+elif app_env == "development":
+    dotenv_path = ".env.development"
+else:
+    dotenv_path = ".env"
 dotenv.load_dotenv(dotenv_path=dotenv_path)
 
 # 설정값 상수

@@ -1,0 +1,22 @@
+# docker-compose.yml - for local development
+
+version: '3.8'
+
+services:
+  payment-server-dev:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      - APP_ENV=development
+    env_file:
+      - .env.development
+    volumes:
+      - .:/app  # Mount code for hot reload
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+    networks:
+      - payment-network
+
+networks:
+  payment-network:
+    driver: bridge

@@ -3,12 +3,9 @@ import dotenv
 import requests
 import portone_server_sdk as portone
 from datetime import datetime, timedelta, timezone
-dotenv.load_dotenv()
+from config import KST, PORTONE_V2_API_KEY_SECRET, PORTONE_IS_FOR_TEST
 
-# 서울 시간(KST, UTC+9) 정의
-KST = timezone(timedelta(hours=9))
-
-client = portone.PaymentClient(secret=os.environ["PORTONE_V2_API_KEY_SECRET"])
+client = portone.PaymentClient(secret=PORTONE_V2_API_KEY_SECRET)
 
 def get_all_schedules():
     schedules = []
@@ -24,12 +21,12 @@ def get_schedules_by_billing_key(billing_key: str):
     url = "https://api.portone.io/payment-schedules"
     headers = {
         "Content-Type": "application/json",
-        "Authorization": f"PortOne {os.environ['PORTONE_V2_API_KEY_SECRET']}"
+        "Authorization": f"PortOne {PORTONE_V2_API_KEY_SECRET}"
     }
     payload = {
         "filter": {
             "billingKey": billing_key,
-            "isForTest": True,
+            "isForTest": PORTONE_IS_FOR_TEST,
             "from": today.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "until": one_month_later.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         }
@@ -53,16 +50,16 @@ def get_schedules():
     url = "https://api.portone.io/payment-schedules"
     headers = {
         "Content-Type": "application/json",
-        "Authorization": f"PortOne {os.environ['PORTONE_V2_API_KEY_SECRET']}"
+        "Authorization": f"PortOne {PORTONE_V2_API_KEY_SECRET}"
     }
     payload = {
         "filter": {
-            "isForTest": True,
+            "isForTest": PORTONE_IS_FOR_TEST,
             "from": today.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "until": one_month_later.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         }
     }
-    print("token", os.environ["PORTONE_V2_API_KEY_SECRET"])
+    print("token", PORTONE_V2_API_KEY_SECRET)
     response = requests.get(url, headers=headers, json=payload)
     response.raise_for_status()
     return response.json()
