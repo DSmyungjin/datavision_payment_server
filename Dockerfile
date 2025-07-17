@@ -17,5 +17,12 @@ COPY . .
 # Expose port
 EXPOSE 8000
 
-# Run the application
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+# Default to sync version, but allow override with APP_MODE env var
+ENV APP_MODE=sync
+
+# Run the application based on APP_MODE
+CMD if [ "$APP_MODE" = "async" ]; then \
+        uvicorn main_async:app --host 0.0.0.0 --port 8000; \
+    else \
+        uvicorn main:app --host 0.0.0.0 --port 8000; \
+    fi

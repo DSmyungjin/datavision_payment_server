@@ -2,11 +2,10 @@
 import logging
 from typing import Dict, Any, Optional, List
 from datetime import datetime, timedelta, timezone
-import os
 import requests
 
 import database as db
-from config import KST
+from config import KST, PORTONE_V2_API_KEY_SECRET
 
 logger = logging.getLogger(__name__)
 
@@ -150,7 +149,7 @@ class BillingKeyService:
             url = "https://api.portone.io/payment-schedules"
             headers = {
                 "Content-Type": "application/json",
-                "Authorization": f"PortOne {os.environ.get('PORTONE_V2_API_KEY_SECRET')}"
+                "Authorization": f"PortOne {PORTONE_V2_API_KEY_SECRET}"
             }
             
             # 페이지네이션을 고려한 조회

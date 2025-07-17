@@ -1,0 +1,187 @@
+name: Deploy to AWS App Runner
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  AWS_REGION: ap-northeast-2
+  ECR_REPOSITORY: datavision-payment-server
+  SERVICE_NAME: datavision-payment-server
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+    
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v2
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ env.AWS_REGION }}
+    
+    - name: Login to Amazon ECR
+      id: login-ecr
+      uses: aws-actions/amazon-ecr-login@v1
+    
+    - name: Build, tag, and push image to Amazon ECR
+      id: build-image
+      env:
+        ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+        IMAGE_TAG: ${{ github.sha }}
+      run: |
+        # Build Docker image
+        docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG .
+        docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+        
+        # Also tag as latest
+        docker tag $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG $ECR_REGISTRY/$ECR_REPOSITORY:latest
+        docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
+        
+        echo "image=$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" >> $GITHUB_OUTPUT
+        echo "latest=$ECR_REGISTRY/$ECR_REPOSITORY:latest" >> $GITHUB_OUTPUT
+    
+    - name: Check if App Runner service exists
+      id: check-service
+      run: |
+        SERVICE_ARN=$(aws apprunner list-services \
+          --region ${{ env.AWS_REGION }} \
+          --query "ServiceSummaryList[?ServiceName=='${{ env.SERVICE_NAME }}'].ServiceArn" \
+          --output text)
+        
+        if [ -z "$SERVICE_ARN" ]; then
+          echo "exists=false" >> $GITHUB_OUTPUT
+        else
+          echo "exists=true" >> $GITHUB_OUTPUT
+          echo "arn=$SERVICE_ARN" >> $GITHUB_OUTPUT
+        fi
+    
+    - name: Create App Runner service
+      if: steps.check-service.outputs.exists == 'false'
+      run: |
+        cat > apprunner-config.json << EOF
+        {
+          "ServiceName": "${{ env.SERVICE_NAME }}",
+          "SourceConfiguration": {
+            "ImageRepository": {
+              "ImageIdentifier": "${{ steps.build-image.outputs.latest }}",
+              "ImageConfiguration": {
+                "Port": "8000",
+                "RuntimeEnvironmentVariables": {
+                  "APP_ENV": "production",
+                  "PORTONE_IS_FOR_TEST": "${{ secrets.PORTONE_IS_FOR_TEST }}",
+                  "JWT_VERIFY_AUDIENCE": "${{ secrets.JWT_VERIFY_AUDIENCE }}",
+                  "SUPABASE_URL": "${{ secrets.SUPABASE_URL }}",
+                  "SUPABASE_SERVICE_ROLE_KEY": "${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}",
+                  "SUPABASE_ANON_KEY": "${{ secrets.SUPABASE_ANON_KEY }}",
+                  "SUPABASE_JWT_SECRET": "${{ secrets.SUPABASE_JWT_SECRET }}",
+                  "PORTONE_V2_API_KEY_SECRET": "${{ secrets.PORTONE_V2_API_KEY_SECRET }}",
+                  "PORTONE_WEBHOOK_SECRET": "${{ secrets.PORTONE_WEBHOOK_SECRET }}",
+                  "CORS_ALLOWED_ORIGINS": "${{ secrets.CORS_ALLOWED_ORIGINS }}"
+                }
+              },
+              "ImageRepositoryType": "ECR"
+            },
+            "AutoDeploymentsEnabled": false
+          },
+          "InstanceConfiguration": {
+            "Cpu": "0.25 vCPU",
+            "Memory": "0.5 GB"
+          },
+          "HealthCheckConfiguration": {
+            "Protocol": "HTTP",
+            "Path": "/health",
+            "Interval": 5,
+            "Timeout": 2,
+            "HealthyThreshold": 3,
+            "UnhealthyThreshold": 5
+          }
+        }
+        EOF
+        
+        SERVICE_ARN=$(aws apprunner create-service \
+          --cli-input-json file://apprunner-config.json \
+          --region ${{ env.AWS_REGION }} \
+          --query 'Service.ServiceArn' \
+          --output text)
+        
+        echo "Created new service: $SERVICE_ARN"
+    
+    - name: Update App Runner service
+      if: steps.check-service.outputs.exists == 'true'
+      run: |
+        # Update both image and environment variables
+        aws apprunner update-service \
+          --service-arn ${{ steps.check-service.outputs.arn }} \
+          --source-configuration "$(cat <<EOF
+        {
+          "ImageRepository": {
+            "ImageIdentifier": "${{ steps.build-image.outputs.latest }}",
+            "ImageConfiguration": {
+              "Port": "8000",
+              "RuntimeEnvironmentVariables": {
+                "APP_ENV": "production",
+                "PORTONE_IS_FOR_TEST": "${{ secrets.PORTONE_IS_FOR_TEST }}",
+                "JWT_VERIFY_AUDIENCE": "${{ secrets.JWT_VERIFY_AUDIENCE }}",
+                "SUPABASE_URL": "${{ secrets.SUPABASE_URL }}",
+                "SUPABASE_SERVICE_ROLE_KEY": "${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}",
+                "SUPABASE_ANON_KEY": "${{ secrets.SUPABASE_ANON_KEY }}",
+                "SUPABASE_JWT_SECRET": "${{ secrets.SUPABASE_JWT_SECRET }}",
+                "PORTONE_V2_API_KEY_SECRET": "${{ secrets.PORTONE_V2_API_KEY_SECRET }}",
+                "PORTONE_WEBHOOK_SECRET": "${{ secrets.PORTONE_WEBHOOK_SECRET }}",
+                "CORS_ALLOWED_ORIGINS": "${{ secrets.CORS_ALLOWED_ORIGINS }}"
+              }
+            },
+            "ImageRepositoryType": "ECR"
+          }
+        }
+        EOF
+        )" \
+          --region ${{ env.AWS_REGION }}
+        
+        echo "Updated existing service"
+    
+    - name: Wait for deployment
+      run: |
+        if [ "${{ steps.check-service.outputs.exists }}" == "true" ]; then
+          SERVICE_ARN="${{ steps.check-service.outputs.arn }}"
+        else
+          SERVICE_ARN=$(aws apprunner list-services \
+            --region ${{ env.AWS_REGION }} \
+            --query "ServiceSummaryList[?ServiceName=='${{ env.SERVICE_NAME }}'].ServiceArn" \
+            --output text)
+        fi
+        
+        echo "Waiting for deployment to complete..."
+        
+        for i in {1..30}; do
+          STATUS=$(aws apprunner describe-service \
+            --service-arn $SERVICE_ARN \
+            --region ${{ env.AWS_REGION }} \
+            --query 'Service.Status' \
+            --output text)
+          
+          if [ "$STATUS" = "RUNNING" ]; then
+            echo "Deployment completed successfully!"
+            
+            SERVICE_URL=$(aws apprunner describe-service \
+              --service-arn $SERVICE_ARN \
+              --region ${{ env.AWS_REGION }} \
+              --query 'Service.ServiceUrl' \
+              --output text)
+            
+            echo "Service URL: https://$SERVICE_URL"
+            break
+          elif [ "$STATUS" = "CREATE_FAILED" ] || [ "$STATUS" = "UPDATE_FAILED" ]; then
+            echo "Deployment failed!"
+            exit 1
+          else
+            echo "Status: $STATUS (attempt $i/30)"
+            sleep 20
+          fi
+        done

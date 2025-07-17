@@ -13,6 +13,13 @@ NC='\033[0m' # No Color
 
 echo -e "${GREEN}Starting AWS Lightsail Container deployment...${NC}"
 
+# Check for async mode flag
+APP_MODE="sync"
+if [[ "$1" == "--async" ]]; then
+    APP_MODE="async"
+    echo -e "${YELLOW}Deploying in ASYNC mode${NC}"
+fi
+
 # Load development environment variables
 if [ -f .env.development ]; then
     echo -e "${GREEN}Loading variables from .env.development${NC}"
@@ -68,6 +75,7 @@ cat > lightsail-deploy.json << EOF
             "image": "payment-server-dev",
             "environment": {
                 "APP_ENV": "development",
+                "APP_MODE": "${APP_MODE}",
                 "PORTONE_IS_FOR_TEST": "${PORTONE_IS_FOR_TEST}",
                 "JWT_VERIFY_AUDIENCE": "${JWT_VERIFY_AUDIENCE}",
                 "SUPABASE_URL": "${SUPABASE_URL}",
@@ -92,7 +100,7 @@ cat > lightsail-deploy.json << EOF
             "unhealthyThreshold": 2,
             "timeoutSeconds": 2,
             "intervalSeconds": 5,
-            "path": "/health"
+            "path": "/"
         }
     }
 }
@@ -124,5 +132,6 @@ rm lightsail-deploy.json lightsail-deploy.json.bak
 
 echo -e "${GREEN}Deployment started!${NC}"
 echo -e "${YELLOW}Container URL: $CONTAINER_URL${NC}"
+echo -e "${YELLOW}Deployment mode: $APP_MODE${NC}"
 echo -e "${YELLOW}Note: It may take a few minutes for the deployment to complete.${NC}"
 echo -e "${YELLOW}Check status with: aws lightsail get-container-services --region $REGION${NC}"
