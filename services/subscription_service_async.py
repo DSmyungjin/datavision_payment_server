@@ -22,10 +22,12 @@ class AsyncSubscriptionService:
     async def get_subscription_status(self, user_id: str) -> Optional[Dict[str, Any]]:
         """사용자의 구독 상태 조회 - 구독이 없어도 entitlement 확인 (비동기)"""
         subscription = await db.get_user_subscription_status(user_id)
+        logger.info(f"Subscription data for user {user_id}: {subscription}")
         
         # 구독이 없으면 활성 entitlement 확인
         if not subscription:
             active_entitlement = await db.get_user_active_entitlement(user_id)
+            logger.info(f"Active entitlement for user {user_id}: {active_entitlement}")
             if active_entitlement:
                 # entitlement 기반 상태 반환
                 plan = await db.get_plan_by_id(active_entitlement.get('plan_id'))

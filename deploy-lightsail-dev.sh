@@ -14,11 +14,8 @@ NC='\033[0m' # No Color
 echo -e "${GREEN}Starting AWS Lightsail Container deployment...${NC}"
 
 # Check for async mode flag
-APP_MODE="sync"
-if [[ "$1" == "--async" ]]; then
-    APP_MODE="async"
-    echo -e "${YELLOW}Deploying in ASYNC mode${NC}"
-fi
+APP_MODE="async"
+
 
 # Load development environment variables
 if [ -f .env.development ]; then

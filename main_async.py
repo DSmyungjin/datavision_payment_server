@@ -5,7 +5,7 @@ from typing import Annotated, Optional, List
 import portone_server_sdk as portone
 from fastapi import Body, Depends, FastAPI, Request, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+# HTTPBearer removed for compatibility
 from pydantic import BaseModel, Field
 import jwt
 
@@ -52,27 +52,34 @@ class SubscriptionStatusModel(BaseModel):
     canceled_at: Optional[str] = Field(None, description="구독 취소일")
     has_billing_key: bool = Field(..., description="현재 구독에 연결된 유효한 결제수단 존재 여부")
     billing_key_id: Optional[str] = Field(None, description="데이터베이스에 저장된 빌링키의 고유 ID")
+    expires_at: Optional[str] = Field(None, description="권한 만료일 (entitlement 기반)")
+    is_trial: Optional[bool] = Field(None, description="무료 체험 또는 무료 플랜 여부")
+
+class GeneralSuccessResponse(BaseModel):
+    success: bool = True
+    message: str
+
+class ResumeSuccessResponse(GeneralSuccessResponse):
+    next_billing_date: str
+
+class DeleteBillingKeyResponse(GeneralSuccessResponse):
+    billing_key_id: str
+    deleted_at: Optional[str]
 
 class BillingsRequestModel(BaseModel):
-    billingKey: str = Field(..., description="결제수단의 빌링키")
-    planId: int = Field(..., description="구독할 요금제 ID")
-
-class CancelSubscriptionModel(BaseModel):
-    confirm: bool = Field(..., description="구독 취소 확인")
-
-class ResumeSubscriptionModel(BaseModel):
-    confirm: bool = Field(..., description="구독 재개 확인")
+    billingKey: str
+    planId: int
 
 class UserInfo(BaseModel):
     id: str
-    email: str
+    email: Optional[str] = None
     full_name: Optional[str] = None
 
 # ==================== FastAPI 앱 ====================
 app = FastAPI(
-    title="Payment Server API (Async)",
-    description="Async version of the payment and subscription API using PortOne V2",
-    version="2.0.0"
+    title="DataVision 구독 결제 API",
+    description="PortOne을 이용한 구독 결제 시스템의 API 명세서입니다.",
+    version="1.0.0"
 )
 
 # CORS 설정
@@ -111,32 +118,36 @@ async def shutdown_event():
     logger.info("PortOne executor 정리 완료")
 
 # ==================== 의존성 ====================
-security = HTTPBearer()
-
-async def get_user_from_jwt(
-    credentials: Annotated[HTTPAuthorizationCredentials, Depends(security)]
-) -> UserInfo:
-    """JWT 토큰에서 사용자 정보 추출 (비동기)"""
-    token = credentials.credentials
+def get_user_from_jwt(authorization: str = Header(None)) -> UserInfo:
+    """JWT 토큰에서 사용자 정보 추출"""
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="JWT 토큰이 필요합니다")
     
+    token = authorization.split(" ")[1]
     try:
         payload = jwt.decode(
-            token,
-            SUPABASE_JWT_SECRET,
+            token, 
+            SUPABASE_JWT_SECRET, 
             algorithms=["HS256"],
-            audience=JWT_VERIFY_AUDIENCE,
-            options={"verify_aud": JWT_VERIFY_AUDIENCE is not None}
+            audience="authenticated",
+            options={"verify_aud": JWT_VERIFY_AUDIENCE}
         )
         
+        user_id = payload.get("sub")
+        if not user_id:
+            raise HTTPException(status_code=401, detail="유효하지 않은 토큰입니다: sub 클레임이 없습니다.")
+            
+        user_metadata = payload.get("user_metadata", {})
+        
         return UserInfo(
-            id=payload.get("sub"),
+            id=user_id,
             email=payload.get("email"),
-            full_name=payload.get("user_metadata", {}).get("full_name")
+            full_name=user_metadata.get("full_name")
         )
     except jwt.ExpiredSignatureError:
-        raise HTTPException(status_code=401, detail="Token has expired")
+        raise HTTPException(status_code=401, detail="토큰이 만료되었습니다")
     except jwt.InvalidTokenError as e:
-        raise HTTPException(status_code=401, detail=f"Invalid token: {str(e)}")
+        raise HTTPException(status_code=401, detail=f"유효하지 않은 토큰입니다: {str(e)}")
 
 # ==================== API 엔드포인트 ====================
 
@@ -166,7 +177,7 @@ async def list_available_plans():
         for plan in plans
     ] if plans else []
 
-@app.get("/api/subscriptions", response_model=Optional[SubscriptionStatusModel])
+@app.get("/api/subscription/status", response_model=Optional[SubscriptionStatusModel])
 async def get_user_subscription(
     user: Annotated[UserInfo, Depends(get_user_from_jwt)]
 ) -> Optional[SubscriptionStatusModel]:
@@ -198,43 +209,42 @@ async def process_billing_key_payment(
         logger.error(f"빌링키 결제 처리 중 오류: {str(e)}")
         raise HTTPException(status_code=500, detail=f"결제 처리 중 오류가 발생했습니다: {str(e)}")
 
-@app.post("/api/cancel-subscription")
+@app.post("/api/subscription/cancel", response_model=GeneralSuccessResponse)
 async def cancel_subscription(
-    user: Annotated[UserInfo, Depends(get_user_from_jwt)],
-    request_data: CancelSubscriptionModel = Body(...),
+    user: Annotated[UserInfo, Depends(get_user_from_jwt)]
 ):
     """구독 취소 (비동기)"""
-    if not request_data.confirm:
-        raise HTTPException(status_code=400, detail="구독 취소를 확인해주세요.")
-    
     try:
         result = await subscription_service.cancel_subscription(user.id)
-        return result
+        return GeneralSuccessResponse(
+            success=True,
+            message=result.get("message", "구독이 취소되었습니다.")
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         logger.error(f"구독 취소 중 오류: {str(e)}")
         raise HTTPException(status_code=500, detail="구독 취소 중 오류가 발생했습니다.")
 
-@app.post("/api/resume-subscription")
+@app.post("/api/subscription/resume", response_model=ResumeSuccessResponse)
 async def resume_subscription(
-    user: Annotated[UserInfo, Depends(get_user_from_jwt)],
-    request_data: ResumeSubscriptionModel = Body(...),
+    user: Annotated[UserInfo, Depends(get_user_from_jwt)]
 ):
     """취소된 구독 재개 (비동기)"""
-    if not request_data.confirm:
-        raise HTTPException(status_code=400, detail="구독 재개를 확인해주세요.")
-    
     try:
         result = await subscription_service.resume_subscription(user.id)
-        return result
+        return ResumeSuccessResponse(
+            success=True,
+            message=result.get("message", "구독이 재개되었습니다."),
+            next_billing_date=result.get("next_billing_date", "")
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         logger.error(f"구독 재개 중 오류: {str(e)}")
         raise HTTPException(status_code=500, detail="구독 재개 중 오류가 발생했습니다.")
 
-@app.delete("/api/billing-keys/{billing_key_id}")
+@app.delete("/api/billing-keys/{billing_key_id}", response_model=DeleteBillingKeyResponse)
 async def delete_billing_key(
     billing_key_id: str,
     user: Annotated[UserInfo, Depends(get_user_from_jwt)],
@@ -242,7 +252,12 @@ async def delete_billing_key(
     """빌링키 삭제 (비동기)"""
     try:
         result = await billing_key_service.delete_billing_key(billing_key_id, user.id)
-        return result
+        return DeleteBillingKeyResponse(
+            success=True,
+            message=result.get("message", "빌링키가 삭제되었습니다."),
+            billing_key_id=billing_key_id,
+            deleted_at=result.get("deleted_at")
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
@@ -266,6 +281,37 @@ async def receive_webhook(request: Request):
     except Exception as e:
         logger.error(f"웹훅 처리 중 오류: {str(e)}")
         return {"error": "Webhook processing error"}, 500
+
+@app.post("/api/payment-schedule/cancel")
+async def cancel_payment_schedule_endpoint(
+    schedule_id: Annotated[str, Body(embed=True, alias="scheduleId")],
+    user: Annotated[UserInfo, Depends(get_user_from_jwt)]
+):
+    """결제 예약 취소 (비동기)"""
+    logger.info(f"결제 예약 취소 요청 - User ID: {user.id}, Schedule ID: {schedule_id}")
+    
+    result = await payment_service.cancel_payment_schedule(schedule_id)
+    
+    if result["success"]:
+        return result
+    else:
+        error_type = result.get("error_type", "UNKNOWN_ERROR")
+        message = result.get("message", "결제 예약 취소에 실패했습니다.")
+        
+        # 에러 타입에 따른 적절한 HTTP 상태 코드 반환
+        status_code_map = {
+            "INVALID_REQUEST": 400,
+            "UNAUTHORIZED": 401,
+            "FORBIDDEN": 403,
+            "BILLING_KEY_NOT_FOUND": 404,
+            "PAYMENT_SCHEDULE_NOT_FOUND": 404,
+            "BILLING_KEY_ALREADY_DELETED": 409,
+            "PAYMENT_SCHEDULE_ALREADY_PROCESSED": 409,
+            "PAYMENT_SCHEDULE_ALREADY_REVOKED": 409,
+        }
+        
+        status_code = status_code_map.get(error_type, 500)
+        raise HTTPException(status_code=status_code, detail=message)
 
 # ==================== 개발/테스트용 엔드포인트 ====================
 @app.delete("/api/test/cleanup-user/{user_id}")

@@ -84,15 +84,24 @@ for noisy in ("httpx", "httpcore", "urllib3"):
 
 async def get_user_active_entitlement(user_id: str, plan_id: int = None) -> Optional[Dict]:
     """
-    사용자의 현재 유효한(만료되지 않은) 권한을 조회합니다.
+    사용자의 현재 권한을 조회합니다.
+    user_id당 하나의 권한만 존재하므로 단순 조회
     """
     try:
-        query = admin_supabase.table('user_entitlements').select('*').eq('user_id', user_id).gt('expires_at', datetime.now(timezone.utc).isoformat())
-        if plan_id:
-            query = query.eq('plan_id', plan_id)
+        response = await admin_supabase.table('user_entitlements')\
+            .select('*')\
+            .eq('user_id', user_id)\
+            .single()\
+            .execute()
         
-        response = await query.order('expires_at', desc=True).limit(1).execute()
-        return response.data[0] if response.data else None
+        if response.data:
+            # 만료 여부 확인
+            expires_at = datetime.fromisoformat(response.data['expires_at'].replace('Z', '+00:00'))
+            if expires_at > datetime.now(timezone.utc):
+                # plan_id 필터링 (옵션)
+                if plan_id is None or response.data['plan_id'] == plan_id:
+                    return response.data
+        return None
     except Exception as e:
         logging.error(f"사용자 권한 조회 중 오류: {str(e)}")
         return None
@@ -104,7 +113,8 @@ async def create_user_entitlement(
     subscription_id: str
 ) -> Optional[Dict]:
     """
-    사용자에게 새로운 서비스 이용 권한을 부여합니다.
+    사용자의 권한을 생성하거나 업데이트합니다.
+    user_id당 하나의 권한만 유지 (UPSERT)
     """
     try:
         entitlement_data = {
@@ -112,14 +122,20 @@ async def create_user_entitlement(
             "plan_id": plan_id,
             "expires_at": expires_at.isoformat(),
             "subscription_id": subscription_id,
+            "updated_at": datetime.now(timezone.utc).isoformat()
         }
-        response = await admin_supabase.table('user_entitlements').insert(entitlement_data).execute()
+        
+        # UPSERT: user_id로 충돌 시 업데이트
+        response = await admin_supabase.table('user_entitlements')\
+            .upsert(entitlement_data, on_conflict='user_id')\
+            .execute()
+            
         if response.data:
-            logging.info(f"사용자 권한 생성 완료 - User: {user_id}, Plan: {plan_id}, Expires: {expires_at}")
+            logging.info(f"사용자 권한 설정 완료 - User: {user_id}, Plan: {plan_id}, Expires: {expires_at}")
             return response.data[0]
         return None
     except Exception as e:
-        logging.error(f"사용자 권한 생성 중 오류: {str(e)}")
+        logging.error(f"사용자 권한 설정 중 오류: {str(e)}")
         return None
 
 async def ensure_user_exists(user_id: str) -> bool:
@@ -936,26 +952,26 @@ async def handle_payment_success(payment_id: str, user_id: str, amount: int) -> 
                         else:  # MONTHLY or default
                             extension_days = 30
                         
-                        # 사용자의 활성 entitlement 찾기
+                        # 사용자의 entitlement 갱신 또는 생성
                         active_entitlement = await get_user_active_entitlement(user_id)
+                        
                         if active_entitlement:
-                            # 기존 entitlement 연장
-                            new_expires_at = datetime.now(timezone.utc) + timedelta(days=extension_days)
-                            await admin_supabase.table('user_entitlements').update({
-                                'expires_at': new_expires_at.isoformat(),
-                                'updated_at': datetime.now(timezone.utc).isoformat()
-                            }).eq('id', active_entitlement['id']).execute()
-                            logging.info(f"Entitlement 연장 완료 - User: {user_id}, 새 만료일: {new_expires_at}, 연장 기간: {extension_days}일")
+                            # 기존 권한이 있으면 만료일부터 연장
+                            current_expires = datetime.fromisoformat(active_entitlement['expires_at'].replace('Z', '+00:00'))
+                            base_date = datetime.now(timezone.utc) if current_expires < datetime.now(timezone.utc) else current_expires
+                            new_expires_at = base_date + timedelta(days=extension_days)
                         else:
-                            # 새 entitlement 생성 (만료된 경우)
+                            # 권한이 없으면 현재부터 시작
                             new_expires_at = datetime.now(timezone.utc) + timedelta(days=extension_days)
-                            await create_user_entitlement(
-                                user_id=user_id,
-                                plan_id=plan_id,
-                                expires_at=new_expires_at,
-                                subscription_id=subscription['id']
-                            )
-                            logging.info(f"새 Entitlement 생성 완료 - User: {user_id}, Plan: {plan_id}, 기간: {extension_days}일")
+                        
+                        # UPSERT로 간단하게 처리
+                        await create_user_entitlement(
+                            user_id=user_id,
+                            plan_id=plan_id,
+                            expires_at=new_expires_at,
+                            subscription_id=subscription['id']
+                        )
+                        logging.info(f"Entitlement 갱신 완료 - User: {user_id}, Plan: {plan_id}, 새 만료일: {new_expires_at}, 기간: {extension_days}일")
         
         return True
         
@@ -1014,50 +1030,17 @@ async def handle_payment_failure(payment_id: str, user_id: str, reason: str) -> 
 
 async def handle_successful_payment_webhook(payment_id: str, user_id: str, amount: int) -> bool:
     """
-    결제 성공 웹훅 처리 - user_entitlements 갱신 포함
+    결제 성공 웹훅 처리
+    handle_payment_success 함수가 이미 entitlement 갱신을 처리하므로
+    여기서는 추가 처리가 필요하지 않습니다.
     """
     try:
         logging.info("결제 성공 웹훅 처리 시작 | payment_id=%s user_id=%s amount=%s", payment_id, user_id, amount)
         
-        # 1. 기본 결제 성공 처리
+        # handle_payment_success가 모든 처리를 담당 (entitlement 갱신 포함)
         success = await handle_payment_success(payment_id, user_id, amount)
-        if not success:
-            return False
         
-        # 2. user_entitlements 갱신 (트라이얼 → 정기결제 전환 시)
-        subscription = await get_user_subscription(user_id)
-        if subscription:
-            plan_id = subscription.get('plan_id')
-            if plan_id:
-                # 현재 권한이 있다면 다음 달까지 연장
-                existing_entitlement = await get_user_active_entitlement(user_id, plan_id)
-                
-                if existing_entitlement:
-                    # 기존 권한이 있으면 1개월 연장
-                    current_expires = datetime.fromisoformat(existing_entitlement['expires_at'].replace('Z', '+00:00'))
-                    new_expires = current_expires + timedelta(days=30)
-                    
-                    # 새로운 entitlement 생성 (기존 것은 자동으로 만료됨)
-                    await create_user_entitlement(
-                        user_id=user_id,
-                        plan_id=plan_id,
-                        expires_at=new_expires,
-                        subscription_id=subscription['id']
-                    )
-                    logging.info(f"기존 권한 연장 - 새 만료일: {new_expires}")
-                else:
-                    # 권한이 없으면 지금부터 1개월 새로 부여
-                    new_expires = datetime.now(timezone.utc) + timedelta(days=30)
-                    
-                    await create_user_entitlement(
-                        user_id=user_id,
-                        plan_id=plan_id,
-                        expires_at=new_expires,
-                        subscription_id=subscription['id']
-                    )
-                    logging.info(f"새 권한 부여 - 만료일: {new_expires}")
-        
-        return True
+        return success
         
     except Exception as e:
         logging.exception("결제 성공 웹훅 처리 중 오류: %s", str(e))
@@ -1448,3 +1431,170 @@ async def get_active_schedule_ids_for_subscription(subscription_id: str) -> List
     except Exception as e:
         logging.error(f"활성 스케줄 조회 중 오류: {str(e)}")
         return []
+
+# =============================================================================
+# 10. Entitlement 유틸리티 함수들
+# =============================================================================
+
+async def extend_user_entitlement(user_id: str, additional_days: int) -> Optional[Dict]:
+    """
+    사용자의 현재 권한을 연장합니다.
+    """
+    try:
+        current = await get_user_active_entitlement(user_id)
+        if not current:
+            return None
+        
+        current_expires = datetime.fromisoformat(current['expires_at'].replace('Z', '+00:00'))
+        new_expires = current_expires + timedelta(days=additional_days)
+        
+        return await create_user_entitlement(
+            user_id=user_id,
+            plan_id=current['plan_id'],
+            expires_at=new_expires,
+            subscription_id=current['subscription_id']
+        )
+    except Exception as e:
+        logging.error(f"권한 연장 중 오류: {str(e)}")
+        return None
+
+
+async def change_user_plan(
+    user_id: str,
+    new_plan_id: int,
+    immediate: bool = False
+) -> Dict[str, Any]:
+    """
+    사용자의 플랜을 변경합니다.
+    
+    Args:
+        user_id: 사용자 ID
+        new_plan_id: 새로운 플랜 ID
+        immediate: True면 즉시 변경, False면 현재 플랜 만료 후 변경
+    
+    Returns:
+        Dict: {'success': bool, 'message': str, 'effective_date': str}
+    """
+    try:
+        # 1. 현재 구독 확인
+        subscription = await get_user_subscription(user_id)
+        if not subscription:
+            return {
+                'success': False,
+                'message': '활성 구독이 없습니다',
+                'effective_date': None
+            }
+        
+        current_plan_id = subscription.get('plan_id')
+        if current_plan_id == new_plan_id:
+            return {
+                'success': False,
+                'message': '이미 동일한 플랜을 사용 중입니다',
+                'effective_date': None
+            }
+        
+        # 2. 새 플랜 정보 조회
+        new_plan = await get_plan_by_id(new_plan_id)
+        if not new_plan:
+            return {
+                'success': False,
+                'message': '유효하지 않은 플랜입니다',
+                'effective_date': None
+            }
+        
+        # 3. 현재 활성 entitlement 조회
+        current_entitlement = await get_user_active_entitlement(user_id, current_plan_id)
+        
+        if immediate:
+            # 즉시 변경 모드
+            # 3a. 구독 정보 업데이트
+            update_success = await update_subscription(
+                subscription_id=subscription['id'],
+                plan_id=new_plan_id
+            )
+            
+            if not update_success:
+                return {
+                    'success': False,
+                    'message': '구독 업데이트 실패',
+                    'effective_date': None
+                }
+            
+            # 3b. 새 플랜의 entitlement로 직접 업데이트 (덮어쓰기)
+            
+            # 3c. 새 플랜의 entitlement 생성
+            # 기존 만료일까지 또는 현재부터 billing cycle에 따라
+            if current_entitlement:
+                current_expires = datetime.fromisoformat(current_entitlement['expires_at'].replace('Z', '+00:00'))
+                # 업그레이드인 경우 남은 기간 유지, 다운그레이드인 경우 즉시 적용
+                current_plan = await get_plan_by_id(current_plan_id)
+                if new_plan.get('price', 0) > current_plan.get('price', 0):
+                    # 업그레이드: 기존 만료일 유지
+                    new_expires = current_expires
+                else:
+                    # 다운그레이드: 즉시 적용, 새로운 billing cycle 시작
+                    billing_cycle = new_plan.get('billing_cycle', 'MONTHLY')
+                    days = 365 if billing_cycle == 'YEARLY' else 30
+                    new_expires = datetime.now(timezone.utc) + timedelta(days=days)
+            else:
+                # entitlement가 없는 경우 새로 시작
+                billing_cycle = new_plan.get('billing_cycle', 'MONTHLY')
+                days = 365 if billing_cycle == 'YEARLY' else 30
+                new_expires = datetime.now(timezone.utc) + timedelta(days=days)
+            
+            await create_user_entitlement(
+                user_id=user_id,
+                plan_id=new_plan_id,
+                expires_at=new_expires,
+                subscription_id=subscription['id']
+            )
+            
+            effective_date = datetime.now(timezone.utc).isoformat()
+            message = f"플랜이 즉시 변경되었습니다: {new_plan.get('name')}"
+            
+        else:
+            # 예약 변경 모드 (현재 플랜 만료 후 변경)
+            # 구독에 예약된 플랜 정보 저장
+            update_success = await update_subscription(
+                subscription_id=subscription['id'],
+                scheduled_plan_id=new_plan_id
+            )
+            
+            if not update_success:
+                return {
+                    'success': False,
+                    'message': '플랜 변경 예약 실패',
+                    'effective_date': None
+                }
+            
+            effective_date = current_entitlement['expires_at'] if current_entitlement else subscription.get('next_billing_date')
+            message = f"플랜 변경이 예약되었습니다. {effective_date}부터 {new_plan.get('name')} 플랜이 적용됩니다"
+        
+        # 4. 히스토리 기록
+        await log_subscription_history(
+            subscription_id=subscription['id'],
+            user_id=user_id,
+            plan_id=new_plan_id,
+            new_status='active',
+            reason=f'PLAN_CHANGE_{"IMMEDIATE" if immediate else "SCHEDULED"}',
+            previous_status='active',
+            metadata={
+                'from_plan_id': current_plan_id,
+                'to_plan_id': new_plan_id,
+                'immediate': immediate
+            }
+        )
+        
+        return {
+            'success': True,
+            'message': message,
+            'effective_date': effective_date
+        }
+        
+    except Exception as e:
+        logging.error(f"플랜 변경 중 오류: {str(e)}")
+        return {
+            'success': False,
+            'message': f'플랜 변경 중 오류가 발생했습니다: {str(e)}',
+            'effective_date': None
+        }
