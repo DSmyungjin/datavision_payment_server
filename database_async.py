@@ -1395,9 +1395,9 @@ async def reset_test_user_to_fresh_state(user_id: str) -> bool:
         logging.error(f"❌ 사용자 초기화 중 오류: {str(e)}")
         return False
 
-async def get_active_plans() -> List[Dict]:
+async def get_active_plans(is_test: bool = False) -> List[Dict]:
     """활성화된 모든 요금제 목록을 조회합니다."""
-    response = await admin_supabase.table('plans').select('*').eq('is_active', True).execute()
+    response = await admin_supabase.table('plans').select('*').eq('is_active', True).eq('is_test', is_test).execute()
     return response.data if response.data else []
 
 async def get_plan_by_id(plan_id: int) -> Optional[Dict]:

@@ -162,9 +162,9 @@ async def health_check():
     return {"status": "healthy", "service": "payment-server-async"}
 
 @app.get("/api/plans", response_model=List[PlanModel])
-async def list_available_plans():
+async def list_available_plans(is_test: bool = False):
     """사용 가능한 요금제 목록 조회 (비동기)"""
-    plans = await db.get_active_plans()
+    plans = await db.get_active_plans(is_test)
     
     return [
         PlanModel(
