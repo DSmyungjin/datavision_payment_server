@@ -13,11 +13,7 @@ NC='\033[0m' # No Color
 
 echo -e "${GREEN}Starting AWS Lightsail Container PRODUCTION deployment...${NC}"
 
-# Check for async mode flag
-APP_MODE="async"
-
-
-echo -e "${RED}WARNING: This will deploy to PRODUCTION environment (mode: $APP_MODE)!${NC}"
+echo -e "${RED}WARNING: This will deploy to PRODUCTION environment!${NC}"
 read -p "Are you sure you want to continue? (y/N) " -n 1 -r
 echo
 if [[ ! $REPLY =~ ^[Yy]$ ]]; then
@@ -80,7 +76,6 @@ cat > lightsail-deploy.json << EOF
             "image": "payment-server-prod",
             "environment": {
                 "APP_ENV": "production",
-                "APP_MODE": "${APP_MODE}",
                 "PORTONE_IS_FOR_TEST": "${PORTONE_IS_FOR_TEST:-false}",
                 "JWT_VERIFY_AUDIENCE": "${JWT_VERIFY_AUDIENCE:-true}",
                 "SUPABASE_URL": "${SUPABASE_URL}",
@@ -137,6 +132,5 @@ rm lightsail-deploy.json lightsail-deploy.json.bak
 
 echo -e "${GREEN}PRODUCTION deployment started!${NC}"
 echo -e "${YELLOW}Container URL: $CONTAINER_URL${NC}"
-echo -e "${YELLOW}Deployment mode: $APP_MODE${NC}"
 echo -e "${YELLOW}Note: It may take several minutes for the deployment to complete.${NC}"
 echo -e "${YELLOW}Check status with: aws lightsail get-container-services --region $REGION${NC}"

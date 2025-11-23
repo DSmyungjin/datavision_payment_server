@@ -1,34 +1,36 @@
-"""구독 관련 비즈니스 로직을 처리하는 서비스 계층"""
+"""구독 관련 비즈니스 로직을 처리하는 비동기 서비스 계층"""
 import logging
 from datetime import datetime, timedelta, date, timezone
 from typing import Dict, Any, Optional, List
 from calendar import monthrange
 
-import database as db
+import database_async as db
 from config import KST, DEFAULT_PAYMENT_HOUR
-from services.payment_service import PaymentService
-from services.billing_key_service import BillingKeyService
+from services.payment_service_async import AsyncPaymentService
+from services.billing_key_service_async import AsyncBillingKeyService
 
 logger = logging.getLogger(__name__)
 
 
-class SubscriptionService:
-    """구독 관리 비즈니스 로직"""
+class AsyncSubscriptionService:
+    """비동기 구독 관리 비즈니스 로직"""
     
-    def __init__(self, payment_service: PaymentService, billing_key_service: BillingKeyService):
+    def __init__(self, payment_service: AsyncPaymentService, billing_key_service: AsyncBillingKeyService):
         self.payment_service = payment_service
         self.billing_key_service = billing_key_service
     
-    def get_subscription_status(self, user_id: str) -> Optional[Dict[str, Any]]:
-        """사용자의 구독 상태 조회 - 구독이 없어도 entitlement 확인"""
-        subscription = db.get_user_subscription_status(user_id)
+    async def get_subscription_status(self, user_id: str) -> Optional[Dict[str, Any]]:
+        """사용자의 구독 상태 조회 - 구독이 없어도 entitlement 확인 (비동기)"""
+        subscription = await db.get_user_subscription_status(user_id)
+        logger.info(f"Subscription data for user {user_id}: {subscription}")
         
         # 구독이 없으면 활성 entitlement 확인
         if not subscription:
-            active_entitlement = db.get_user_active_entitlement(user_id)
+            active_entitlement = await db.get_user_active_entitlement(user_id)
+            logger.info(f"Active entitlement for user {user_id}: {active_entitlement}")
             if active_entitlement:
                 # entitlement 기반 상태 반환
-                plan = db.get_plan_by_id(active_entitlement.get('plan_id'))
+                plan = await db.get_plan_by_id(active_entitlement.get('plan_id'))
                 return {
                     "status": "active",  # entitlement가 있으면 active
                     "plan_name": plan.get("name") if plan else None,
@@ -51,7 +53,7 @@ class SubscriptionService:
         has_billing_key = False
         if billing_key_id:
             if billing_keys_info is None:
-                billing_key_record = db.get_billing_key_for_user(billing_key_id, user_id)
+                billing_key_record = await db.get_billing_key_for_user(billing_key_id, user_id)
                 has_billing_key = bool(billing_key_record and not billing_key_record.get("deleted_at"))
             elif isinstance(billing_keys_info, dict):
                 has_billing_key = not billing_keys_info.get("deleted_at")
@@ -70,48 +72,48 @@ class SubscriptionService:
             "billing_key_id": subscription.get("billing_key_id"),
         }
     
-    def process_billing_key_payment(self, user_id: str, billing_key: str, plan_id: int, user_info: Dict[str, Any]) -> Dict[str, Any]:
-        """빌링키를 이용한 결제 처리 - Entitlement 기반 로직"""
+    async def process_billing_key_payment(self, user_id: str, billing_key: str, plan_id: int, user_info: Dict[str, Any]) -> Dict[str, Any]:
+        """빌링키를 이용한 결제 처리 - Entitlement 기반 로직 (비동기)"""
         logger.info(f"빌링키 결제 요청 - User ID: {user_id}, Plan ID: {plan_id}")
         
         # 1. 요금제 정보 조회 및 검증
-        plan = db.get_plan_by_id(plan_id)
+        plan = await db.get_plan_by_id(plan_id)
         if not plan or not plan.get('is_active'):
             raise ValueError("요금제를 찾을 수 없거나 활성화되지 않았습니다.")
         
         # 2. 사용자의 현재 '활성' 권한 확인
-        active_entitlement = db.get_user_active_entitlement(user_id, plan_id)
+        active_entitlement = await db.get_user_active_entitlement(user_id, plan_id)
         
         # 3. 시나리오 분기
         if active_entitlement:
-            subscription = db.get_user_subscription(user_id)
+            subscription = await db.get_user_subscription(user_id)
             if subscription:
                 # 빌링키만 교체하는 경우
-                return self._handle_active_user_update_billing_key(user_id, billing_key, plan['id'])
+                return await self._handle_active_user_update_billing_key_async(user_id, billing_key, plan['id'])
             else:
                 # 구독은 취소했지만 권한은 남은 경우 -> 재개
-                return self._resume_subscription_with_new_key(user_id, billing_key, plan, active_entitlement)
+                return await self._resume_subscription_with_new_key_async(user_id, billing_key, plan, active_entitlement)
         
         # 4. 유효한 권한이 없음 -> 신규 구독 또는 만료 후 재구독
-        subscription_history = db.get_user_subscription_status(user_id)
+        subscription_history = await db.get_user_subscription_status(user_id)
         has_used_trial = bool(subscription_history)
         
         if not has_used_trial and plan.get('trial_period_days', 0) > 0:
             # 트라이얼 사용한 적 없고, 플랜이 트라이얼을 제공
-            return self._handle_trial_user_payment(user_id, billing_key, plan)
+            return await self._handle_trial_user_payment_async(user_id, billing_key, plan)
         else:
             # 트라이얼 사용했거나, 플랜이 트라이얼 미제공
-            return self._handle_existing_user_payment(user_id, billing_key, plan, user_info)
+            return await self._handle_existing_user_payment_async(user_id, billing_key, plan, user_info)
     
-    def cancel_subscription(self, user_id: str) -> Dict[str, Any]:
-        """구독 취소 처리"""
+    async def cancel_subscription(self, user_id: str) -> Dict[str, Any]:
+        """구독 취소 처리 (비동기)"""
         # 1. 사용자의 활성 구독 정보 조회
-        subscription = db.get_user_subscription(user_id)
+        subscription = await db.get_user_subscription(user_id)
         if not subscription:
             raise ValueError("취소할 활성 구독이 없습니다.")
         
         # 히스토리 기록
-        db.log_subscription_history(
+        await db.log_subscription_history(
             subscription_id=subscription["id"],
             user_id=user_id,
             plan_id=subscription.get("plan_id"),
@@ -121,29 +123,29 @@ class SubscriptionService:
         )
         
         # 2. DB 구독 상태 업데이트
-        db.update_subscription(
+        await db.update_subscription(
             subscription_id=subscription["id"],
             status="canceled",
             canceled_at=datetime.now(KST).isoformat()
         )
         
         # 3. 스케줄 취소 처리
-        self._cancel_subscription_schedules(subscription, user_id)
+        await self._cancel_subscription_schedules_async(subscription, user_id)
         
         return {
             "success": True,
             "message": "구독이 성공적으로 취소되었습니다."
         }
     
-    def resume_subscription(self, user_id: str) -> Dict[str, Any]:
-        """취소된 구독 재개"""
+    async def resume_subscription(self, user_id: str) -> Dict[str, Any]:
+        """취소된 구독 재개 (비동기)"""
         # 1. 취소된 구독 정보 확인
-        subscription = db.get_user_subscription_status(user_id)
+        subscription = await db.get_user_subscription_status(user_id)
         if not subscription or subscription['status'] != 'canceled':
             raise ValueError("재개할 수 있는 취소된 구독이 없습니다.")
         
         billing_key_id = subscription.get("billing_key_id")
-        billing_key_info = db.get_billing_key_for_user(billing_key_id, user_id) if billing_key_id else None
+        billing_key_info = await db.get_billing_key_for_user(billing_key_id, user_id) if billing_key_id else None
         
         if not billing_key_info or not billing_key_info.get("billing_key"):
             raise ValueError("구독을 재개하려면 유효한 결제 수단이 필요합니다.")
@@ -156,7 +158,7 @@ class SubscriptionService:
         next_billing_date = self._calculate_next_billing_date(subscription)
         
         # 3. 결제 예약 생성
-        schedule_result = self.payment_service.create_scheduled_payment(
+        schedule_result = await self.payment_service.create_scheduled_payment(
             billing_key=billing_key_info["billing_key"],
             user_id=user_id,
             payment_time=next_billing_date.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z'),
@@ -168,7 +170,7 @@ class SubscriptionService:
             raise ValueError(f"결제 예약에 실패했습니다: {schedule_result.get('message')}")
         
         # 4. DB 구독 상태 업데이트
-        db_update_success = db.update_subscription(
+        db_update_success = await db.update_subscription(
             subscription_id=subscription['id'],
             status='active',
             canceled_at=None,
@@ -178,11 +180,11 @@ class SubscriptionService:
         
         if not db_update_success:
             # 롤백
-            self.payment_service.cancel_payment_schedule(schedule_result["schedule_id"])
+            await self.payment_service.cancel_payment_schedule(schedule_result["schedule_id"])
             raise ValueError("구독 재개 중 데이터베이스 오류가 발생했습니다.")
         
         # 히스토리 기록
-        db.log_subscription_history(
+        await db.log_subscription_history(
             subscription_id=subscription['id'],
             user_id=user_id,
             plan_id=plan.get("id"),
@@ -197,11 +199,11 @@ class SubscriptionService:
             "next_billing_date": next_billing_date.date().isoformat()
         }
     
-    # Private helper methods
-    def _handle_active_user_update_billing_key(self, user_id: str, billing_key: str, plan_id: int) -> Dict[str, Any]:
-        """활성 구독자의 빌링키 업데이트"""
-        billing_key_id = db.save_billing_key(user_id, billing_key)
-        update_success = db.update_subscription(user_id=user_id, billing_key_id=billing_key_id, plan_id=plan_id)
+    # Private helper methods (비동기 버전)
+    async def _handle_active_user_update_billing_key_async(self, user_id: str, billing_key: str, plan_id: int) -> Dict[str, Any]:
+        """활성 구독자의 빌링키 업데이트 (비동기)"""
+        billing_key_id = await db.save_billing_key(user_id, billing_key)
+        update_success = await db.update_subscription(user_id=user_id, billing_key_id=billing_key_id, plan_id=plan_id)
         
         if update_success:
             return {
@@ -212,18 +214,18 @@ class SubscriptionService:
         else:
             raise Exception("구독 업데이트 실패")
     
-    def _resume_subscription_with_new_key(self, user_id: str, billing_key: str, plan: dict, entitlement: dict) -> Dict[str, Any]:
-        """권한은 남았지만 구독이 취소된 사용자가 새 빌링키로 재개"""
+    async def _resume_subscription_with_new_key_async(self, user_id: str, billing_key: str, plan: dict, entitlement: dict) -> Dict[str, Any]:
+        """권한은 남았지만 구독이 취소된 사용자가 새 빌링키로 재개 (비동기)"""
         logger.info(f"구독 재개 처리 (새 빌링키) - User ID: {user_id}")
         
         # 1. 새 빌링키 저장
-        billing_key_id = db.save_billing_key(user_id, billing_key)
+        billing_key_id = await db.save_billing_key(user_id, billing_key)
         if not billing_key_id:
             raise ValueError("새로운 결제 수단 저장에 실패했습니다.")
         
         # 2. 기존 구독 재활성화
         subscription_id = entitlement.get('subscription_id')
-        db.update_subscription(
+        await db.update_subscription(
             subscription_id=subscription_id,
             status='active',
             billing_key_id=billing_key_id,
@@ -232,7 +234,7 @@ class SubscriptionService:
         
         # 3. 남은 권한 만료일에 맞춰 결제 예약
         expires_at = datetime.fromisoformat(entitlement['expires_at'].replace('Z', '+00:00')).astimezone(KST)
-        schedule_result = self.payment_service.create_scheduled_payment(
+        schedule_result = await self.payment_service.create_scheduled_payment(
             billing_key=billing_key,
             user_id=user_id,
             payment_time=expires_at.astimezone(timedelta(hours=0)).isoformat().replace('+00:00', 'Z'),
@@ -244,7 +246,7 @@ class SubscriptionService:
             raise ValueError(f"결제 예약에 실패했습니다: {schedule_result.get('message')}")
         
         # 4. 구독 정보 업데이트
-        db.update_subscription(subscription_id=subscription_id, pg_schedule_id=schedule_result["payment_id"])
+        await db.update_subscription(subscription_id=subscription_id, pg_schedule_id=schedule_result["payment_id"])
         
         return {
             "success": True,
@@ -253,8 +255,8 @@ class SubscriptionService:
             "next_payment_date": expires_at.date().isoformat()
         }
     
-    def _handle_trial_user_payment(self, user_id: str, billing_key: str, plan: dict) -> Dict[str, Any]:
-        """신규 사용자 트라이얼 처리"""
+    async def _handle_trial_user_payment_async(self, user_id: str, billing_key: str, plan: dict) -> Dict[str, Any]:
+        """신규 사용자 트라이얼 처리 (비동기)"""
         logger.info(f"신규 사용자 트라이얼 처리 - User ID: {user_id}")
         
         trial_days = plan.get('trial_period_days', 0)
@@ -262,10 +264,10 @@ class SubscriptionService:
             raise ValueError("이 플랜은 무료 체험을 제공하지 않습니다.")
         
         # 빌링키 저장
-        billing_key_id = db.save_billing_key(user_id, billing_key)
+        billing_key_id = await db.save_billing_key(user_id, billing_key)
         
         # 트라이얼 첫 결제 예약
-        result = self.payment_service.create_trial_payment(
+        result = await self.payment_service.create_trial_payment(
             billing_key=billing_key,
             user_id=user_id,
             trial_days=trial_days,
@@ -286,12 +288,12 @@ class SubscriptionService:
         else:
             raise ValueError(f"트라이얼 결제 예약에 실패했습니다: {result['message']}")
     
-    def _handle_existing_user_payment(self, user_id: str, billing_key: str, plan: dict, user_info: Dict[str, Any]) -> Dict[str, Any]:
-        """기존 사용자 즉시 결제 처리"""
+    async def _handle_existing_user_payment_async(self, user_id: str, billing_key: str, plan: dict, user_info: Dict[str, Any]) -> Dict[str, Any]:
+        """기존 사용자 즉시 결제 처리 (비동기)"""
         logger.info(f"기존 사용자 즉시 결제 처리 - User ID: {user_id}")
         
         # 즉시 결제 실행
-        payment_result = self.payment_service.process_immediate_payment(
+        payment_result = await self.payment_service.process_immediate_payment(
             user_id=user_id,
             billing_key=billing_key,
             plan=plan,
@@ -307,17 +309,17 @@ class SubscriptionService:
         billing_days = 365 if billing_cycle == 'YEARLY' else 30
         
         next_billing_date = (datetime.now(KST) + timedelta(days=billing_days)).date().isoformat()
-        subscription = db.get_user_subscription_status(user_id)
+        subscription = await db.get_user_subscription_status(user_id)
         
         if subscription:
-            subscription_info = db.reactivate_subscription(
+            subscription_info = await db.reactivate_subscription(
                 user_id=user_id,
                 billing_key=billing_key,
                 next_billing_date=next_billing_date,
                 plan_id=plan['id']
             )
         else:
-            subscription_info = db.create_full_subscription(
+            subscription_info = await db.create_full_subscription(
                 user_id=user_id,
                 billing_key=billing_key,
                 next_billing_date=next_billing_date,
@@ -325,7 +327,7 @@ class SubscriptionService:
             )
         
         # 다음 정기 결제 예약
-        next_payment_schedule = self.payment_service.create_recurring_payment(
+        next_payment_schedule = await self.payment_service.create_recurring_payment(
             billing_key=billing_key,
             user_id=user_id,
             days_offset=billing_days,
@@ -334,7 +336,7 @@ class SubscriptionService:
         
         # 스케줄 ID 업데이트
         if next_payment_schedule.get("success") and subscription_info:
-            db.update_subscription(
+            await db.update_subscription(
                 subscription_id=subscription_info.get("subscription_id"),
                 pg_schedule_id=next_payment_schedule.get("schedule_id")
             )
@@ -354,7 +356,7 @@ class SubscriptionService:
         }
     
     def _calculate_next_billing_date(self, subscription: Dict[str, Any]) -> datetime:
-        """다음 결제일 계산"""
+        """다음 결제일 계산 (동기 - 비동기 변환 불필요)"""
         trial_ends_at_str = subscription.get("trial_ends_at")
         
         if trial_ends_at_str:
@@ -365,7 +367,7 @@ class SubscriptionService:
         return self._calculate_next_monthly_payment_date()
     
     def _calculate_next_monthly_payment_date(self) -> datetime:
-        """다음 월 정기 결제 날짜 계산"""
+        """다음 월 정기 결제 날짜 계산 (동기 - 비동기 변환 불필요)"""
         now = datetime.now(KST)
         current_day = now.day
         
@@ -394,18 +396,26 @@ class SubscriptionService:
             tzinfo=KST
         )
     
-    def _cancel_subscription_schedules(self, subscription: Dict[str, Any], user_id: str) -> None:
-        """구독 관련 모든 스케줄 취소"""
+    async def _cancel_subscription_schedules_async(self, subscription: Dict[str, Any], user_id: str) -> None:
+        """구독 관련 모든 스케줄 취소 (비동기)"""
         # DB에서 활성 스케줄 조회 및 취소
-        db_schedule_ids = db.get_active_schedule_ids_for_subscription(subscription["id"])
+        db_schedule_ids = await db.get_active_schedule_ids_for_subscription(subscription["id"])
         if db_schedule_ids:
             logger.info(f"DB에서 조회한 {len(db_schedule_ids)}개의 스케줄 취소")
+            # 병렬로 스케줄 취소
+            tasks = []
             for schedule_id in db_schedule_ids:
-                self.payment_service.cancel_payment_schedule(schedule_id)
+                task = self.payment_service.cancel_payment_schedule(schedule_id)
+                tasks.append(task)
+            await asyncio.gather(*tasks, return_exceptions=True)
         
         # 스케줄 히스토리 업데이트
-        canceled_count = db.cancel_all_active_schedules_for_subscription(
+        canceled_count = await db.cancel_all_active_schedules_for_subscription(
             subscription["id"], 
             "USER_CANCELLED"
         )
         logger.info(f"구독 취소로 인해 {canceled_count}개의 스케줄이 취소되었습니다.")
+
+
+# asyncio 임포트 추가 (맨 위로 이동)
+import asyncio

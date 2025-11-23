@@ -1,10 +1,11 @@
-"""리팩토링된 FastAPI 애플리케이션 - 클린 아키텍처 적용"""
+"""비동기 FastAPI 애플리케이션 - 클린 아키텍처 적용"""
 import logging
 from typing import Annotated, Optional, List
 
 import portone_server_sdk as portone
 from fastapi import Body, Depends, FastAPI, Request, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+# HTTPBearer removed for compatibility
 from pydantic import BaseModel, Field
 import jwt
 
@@ -17,14 +18,17 @@ from config import (
     JWT_VERIFY_AUDIENCE
 )
 
-# 서비스 import
-from services.subscription_service import SubscriptionService
-from services.payment_service import PaymentService
-from services.billing_key_service import BillingKeyService
-from services.webhook_service import WebhookService
+# 비동기 서비스 import
+from services.subscription_service_async import AsyncSubscriptionService
+from services.payment_service_async import AsyncPaymentService
+from services.billing_key_service_async import AsyncBillingKeyService
+from services.webhook_service_async import AsyncWebhookService
 
-# 데이터베이스 import
-import database as db
+# 비동기 데이터베이스 import
+import database_async as db
+
+# 비동기 PortOne 클라이언트 import
+from portone_async import AsyncPortOneClient, cleanup_portone_executor
 
 # ==================== 로깅 설정 ====================
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -71,13 +75,14 @@ class UserInfo(BaseModel):
     email: Optional[str] = None
     full_name: Optional[str] = None
 
-# ==================== FastAPI App 초기화 ====================
+# ==================== FastAPI 앱 ====================
 app = FastAPI(
     title="DataVision 구독 결제 API",
     description="PortOne을 이용한 구독 결제 시스템의 API 명세서입니다.",
-    version="1.0.0",
+    version="1.0.0"
 )
 
+# CORS 설정
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ALLOWED_ORIGINS,
@@ -86,36 +91,33 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ==================== 의존성 주입 설정 ====================
-# PortOne 클라이언트
-portone_client = portone.PaymentClient(secret=PORTONE_V2_API_KEY_SECRET)
+# ==================== 전역 클라이언트 및 서비스 ====================
+# 동기 PortOne 클라이언트 (비동기 래퍼를 위해 필요)
+sync_portone_client = portone.PaymentClient(secret=PORTONE_V2_API_KEY_SECRET)
 
-# 서비스 인스턴스 생성
-payment_service = PaymentService(portone_client)
-billing_key_service = BillingKeyService(portone_client)
-subscription_service = SubscriptionService(payment_service, billing_key_service)
-webhook_service = WebhookService(portone_client, payment_service)
+# 비동기 PortOne 클라이언트
+portone_client = AsyncPortOneClient(sync_portone_client)
 
-# ==================== Health Check ====================
-@app.get("/health")
-async def health_check():
-    """Health check endpoint for App Runner"""
-    try:
-        # Check database connection
-        plans = db.get_active_plans()
-        db_status = "healthy" if plans is not None else "unhealthy"
-    except Exception as e:
-        logger.error(f"Database health check failed: {e}")
-        db_status = "unhealthy"
-    
-    return {
-        "status": "healthy",
-        "database": db_status,
-        "service": "payment-server",
-        "version": "1.0.0"
-    }
+# 비동기 서비스 인스턴스
+payment_service = AsyncPaymentService(portone_client)
+billing_key_service = AsyncBillingKeyService(portone_client)
+subscription_service = AsyncSubscriptionService(payment_service, billing_key_service)
+webhook_service = AsyncWebhookService(portone_client, payment_service)
 
-# ==================== 인증 관련 ====================
+# ==================== Startup/Shutdown Events ====================
+@app.on_event("startup")
+async def startup_event():
+    """애플리케이션 시작 시 비동기 클라이언트 초기화"""
+    await db.init_async_clients()
+    logger.info("비동기 데이터베이스 클라이언트 초기화 완료")
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    """애플리케이션 종료 시 리소스 정리"""
+    await cleanup_portone_executor()
+    logger.info("PortOne executor 정리 완료")
+
+# ==================== 의존성 ====================
 def get_user_from_jwt(authorization: str = Header(None)) -> UserInfo:
     """JWT 토큰에서 사용자 정보 추출"""
     if not authorization or not authorization.startswith("Bearer "):
@@ -148,20 +150,53 @@ def get_user_from_jwt(authorization: str = Header(None)) -> UserInfo:
         raise HTTPException(status_code=401, detail=f"유효하지 않은 토큰입니다: {str(e)}")
 
 # ==================== API 엔드포인트 ====================
+
+@app.get("/")
+async def read_root():
+    """헬스 체크 엔드포인트"""
+    return {"status": "ok", "service": "payment-server-async"}
+
+@app.get("/health")
+async def health_check():
+    """헬스 체크 엔드포인트 (AWS Lightsail용)"""
+    return {"status": "healthy", "service": "payment-server-async"}
+
 @app.get("/api/plans", response_model=List[PlanModel])
-def list_available_plans():
-    """사용 가능한 요금제 목록 조회"""
-    plans = db.get_active_plans()
-    return plans if plans else []
+async def list_available_plans(is_test: bool = False):
+    """사용 가능한 요금제 목록 조회 (비동기)"""
+    plans = await db.get_active_plans(is_test)
+    
+    return [
+        PlanModel(
+            id=plan['id'],
+            name=plan['name'],
+            price=plan['price'],
+            billing_cycle=plan.get('billing_cycle', 'MONTHLY'),
+            trial_period_days=plan.get('trial_period_days', 0)
+        )
+        for plan in plans
+    ] if plans else []
+
+@app.get("/api/subscription/status", response_model=Optional[SubscriptionStatusModel])
+async def get_user_subscription(
+    user: Annotated[UserInfo, Depends(get_user_from_jwt)]
+) -> Optional[SubscriptionStatusModel]:
+    """사용자의 구독 상태 조회 (비동기)"""
+    subscription_data = await subscription_service.get_subscription_status(user.id)
+    
+    if not subscription_data:
+        return None
+    
+    return SubscriptionStatusModel(**subscription_data)
 
 @app.post("/api/billings")
-def process_billing_key_payment(
+async def process_billing_key_payment(
     user: Annotated[UserInfo, Depends(get_user_from_jwt)],
     request_data: BillingsRequestModel,
 ):
-    """빌링키로 구독 시작 또는 재개"""
+    """빌링키로 구독 시작 또는 재개 (비동기)"""
     try:
-        result = subscription_service.process_billing_key_payment(
+        result = await subscription_service.process_billing_key_payment(
             user_id=user.id,
             billing_key=request_data.billingKey,
             plan_id=request_data.planId,
@@ -174,20 +209,17 @@ def process_billing_key_payment(
         logger.error(f"빌링키 결제 처리 중 오류: {str(e)}")
         raise HTTPException(status_code=500, detail=f"결제 처리 중 오류가 발생했습니다: {str(e)}")
 
-@app.get("/api/subscription/status", response_model=SubscriptionStatusModel)
-def get_subscription_status(user: Annotated[UserInfo, Depends(get_user_from_jwt)]):
-    """현재 구독 상태 조회"""
-    status = subscription_service.get_subscription_status(user.id)
-    if not status:
-        raise HTTPException(status_code=404, detail="구독 정보를 찾을 수 없습니다.")
-    return status
-
 @app.post("/api/subscription/cancel", response_model=GeneralSuccessResponse)
-def cancel_subscription(user: Annotated[UserInfo, Depends(get_user_from_jwt)]):
-    """구독 취소"""
+async def cancel_subscription(
+    user: Annotated[UserInfo, Depends(get_user_from_jwt)]
+):
+    """구독 취소 (비동기)"""
     try:
-        result = subscription_service.cancel_subscription(user.id)
-        return result
+        result = await subscription_service.cancel_subscription(user.id)
+        return GeneralSuccessResponse(
+            success=True,
+            message=result.get("message", "구독이 취소되었습니다.")
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
@@ -195,11 +227,17 @@ def cancel_subscription(user: Annotated[UserInfo, Depends(get_user_from_jwt)]):
         raise HTTPException(status_code=500, detail="구독 취소 중 오류가 발생했습니다.")
 
 @app.post("/api/subscription/resume", response_model=ResumeSuccessResponse)
-def resume_subscription(user: Annotated[UserInfo, Depends(get_user_from_jwt)]):
-    """취소한 구독 재개"""
+async def resume_subscription(
+    user: Annotated[UserInfo, Depends(get_user_from_jwt)]
+):
+    """취소된 구독 재개 (비동기)"""
     try:
-        result = subscription_service.resume_subscription(user.id)
-        return result
+        result = await subscription_service.resume_subscription(user.id)
+        return ResumeSuccessResponse(
+            success=True,
+            message=result.get("message", "구독이 재개되었습니다."),
+            next_billing_date=result.get("next_billing_date", "")
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
@@ -207,14 +245,19 @@ def resume_subscription(user: Annotated[UserInfo, Depends(get_user_from_jwt)]):
         raise HTTPException(status_code=500, detail="구독 재개 중 오류가 발생했습니다.")
 
 @app.delete("/api/billing-keys/{billing_key_id}", response_model=DeleteBillingKeyResponse)
-def delete_billing_key_endpoint(
+async def delete_billing_key(
     billing_key_id: str,
     user: Annotated[UserInfo, Depends(get_user_from_jwt)],
 ):
-    """빌링키 삭제"""
+    """빌링키 삭제 (비동기)"""
     try:
-        result = billing_key_service.delete_billing_key(billing_key_id, user.id)
-        return result
+        result = await billing_key_service.delete_billing_key(billing_key_id, user.id)
+        return DeleteBillingKeyResponse(
+            success=True,
+            message=result.get("message", "빌링키가 삭제되었습니다."),
+            billing_key_id=billing_key_id,
+            deleted_at=result.get("deleted_at")
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
@@ -223,32 +266,31 @@ def delete_billing_key_endpoint(
 
 @app.post("/api/payment/webhook")
 async def receive_webhook(request: Request):
-    """PortOne 웹훅 수신"""
+    """PortOne 웹훅 수신 (비동기)"""
     try:
         body = await request.body()
+        headers = dict(request.headers)
         
-        if not PORTONE_WEBHOOK_SECRET:
-            logger.error("웹훅 시크릿 키가 설정되지 않았습니다.")
-            return {"error": "Internal Server Error"}, 500
-        
-        result = webhook_service.process_payment_webhook(body, dict(request.headers), PORTONE_WEBHOOK_SECRET)
+        result = await webhook_service.process_payment_webhook(
+            body, headers, PORTONE_WEBHOOK_SECRET
+        )
         return result
-        
     except ValueError as e:
-        return {"error": str(e)}, 400
+        logger.error(f"웹훅 검증 실패: {str(e)}")
+        return {"error": "Webhook verification failed"}, 401
     except Exception as e:
-        logger.error(f"웹훅 처리 중 예상치 못한 오류: {str(e)}")
-        return {"error": "Internal Server Error"}, 500
+        logger.error(f"웹훅 처리 중 오류: {str(e)}")
+        return {"error": "Webhook processing error"}, 500
 
 @app.post("/api/payment-schedule/cancel")
-def cancel_payment_schedule_endpoint(
+async def cancel_payment_schedule_endpoint(
     schedule_id: Annotated[str, Body(embed=True, alias="scheduleId")],
     user: Annotated[UserInfo, Depends(get_user_from_jwt)]
 ):
-    """결제 예약 취소"""
+    """결제 예약 취소 (비동기)"""
     logger.info(f"결제 예약 취소 요청 - User ID: {user.id}, Schedule ID: {schedule_id}")
     
-    result = payment_service.cancel_payment_schedule(schedule_id)
+    result = await payment_service.cancel_payment_schedule(schedule_id)
     
     if result["success"]:
         return result
@@ -270,3 +312,22 @@ def cancel_payment_schedule_endpoint(
         
         status_code = status_code_map.get(error_type, 500)
         raise HTTPException(status_code=status_code, detail=message)
+
+# ==================== 개발/테스트용 엔드포인트 ====================
+@app.delete("/api/test/cleanup-user/{user_id}")
+async def cleanup_test_user(
+    user_id: str,
+    user: Annotated[UserInfo, Depends(get_user_from_jwt)],
+    confirm: bool = False,
+):
+    """테스트 사용자 데이터 정리 (비동기)"""
+    # 권한 확인 (예: 관리자만 가능하도록)
+    if user.email != "admin@example.com":
+        raise HTTPException(status_code=403, detail="권한이 없습니다.")
+    
+    result = await db.cleanup_test_user_data(user_id, confirm_deletion=confirm)
+    return result
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)
